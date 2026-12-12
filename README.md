@@ -81,7 +81,7 @@ successful saves and errors, and looks surprised during the display-off
 countdown. Animation pauses in the tray and after display sleep until keyboard
 or mouse input reaches the window. While idle, it often jumps or grazes, sometimes
 bumps into a side and rarely catches cartoon fire. Smoking and appearing in a
-top hat and monocle each have a 22% chance per idle-event roll.
+top hat each have a 22% chance per idle-event roll.
 Toilet humour and the smoking-to-fire sequence are rarer. All antics are enabled with no off
 switch. They are visual only, use visible idle time, and yield to app reactions.
 The tray menu also provides **Turn off all displays** for the same sleep action.

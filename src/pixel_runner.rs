@@ -21,7 +21,6 @@ const HAT_OUTLINE: Color32 = Color32::from_rgb(24, 29, 43);
 const HAT_CROWN: Color32 = Color32::from_rgb(57, 64, 85);
 const HAT_HIGHLIGHT: Color32 = Color32::from_rgb(128, 142, 165);
 const HAT_BAND: Color32 = Color32::from_rgb(173, 91, 110);
-const MONOCLE_GOLD: Color32 = Color32::from_rgb(255, 218, 128);
 const REACTION_DURATION: Duration = Duration::from_millis(2500);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -340,14 +339,6 @@ fn draw_props(
             pixel(24.0 + tip, 0.0 - tip, 6.0, 1.0, HAT_BAND);
             pixel(21.0 + tip, 2.0 - tip, 12.0, 2.0, HAT_OUTLINE);
             pixel(22.0 + tip, 2.0 - tip, 10.0, 1.0, HAT_HIGHLIGHT);
-            // A gold ring around the eye, with a short chain to the cheek.
-            pixel(25.0, 5.0, 3.0, 1.0, MONOCLE_GOLD);
-            pixel(24.0, 6.0, 1.0, 4.0, MONOCLE_GOLD);
-            pixel(28.0, 6.0, 1.0, 4.0, MONOCLE_GOLD);
-            pixel(25.0, 10.0, 3.0, 1.0, MONOCLE_GOLD);
-            pixel(24.0, 10.0, 1.0, 1.0, MONOCLE_GOLD);
-            pixel(23.0, 11.0, 1.0, 2.0, MONOCLE_GOLD);
-            pixel(24.0, 13.0, 1.0, 1.0, MONOCLE_GOLD);
         }
         Antic::Bump => {
             let colours = [
@@ -819,7 +810,7 @@ mod tests {
     }
 
     #[test]
-    fn top_hat_and_monocle_tip_and_mirror_without_leaving_the_lane() {
+    fn top_hat_tips_and_mirrors_without_covering_the_face() {
         for dark in [false, true] {
             let mut faces = Vec::new();
             for facing_right in [true, false] {
@@ -850,8 +841,10 @@ mod tests {
                             }
                         })
                         .collect();
-                    assert_eq!(props.len(), 13);
+                    assert_eq!(props.len(), 6);
                     for (rect, _) in &props {
+                        // Nothing below the brim should cover the eyes or cheek.
+                        assert!(rect.bottom() <= origin.y + 4.0 * SCALE);
                         assert!(rect.top() >= 0.0 && rect.bottom() <= FOOTER_LANE_HEIGHT as f32);
                         assert!(
                             rect.left() >= origin.x && rect.right() <= origin.x + SPRITE_SIZE.x
@@ -862,28 +855,19 @@ mod tests {
                         .find(|(_, colour)| *colour == HAT_OUTLINE)
                         .unwrap()
                         .0;
-                    let ring = props
-                        .iter()
-                        .find(|(_, colour)| *colour == MONOCLE_GOLD)
-                        .unwrap()
-                        .0;
                     assert!(hat.top() < origin.y);
-                    assert!(ring.top() >= origin.y && ring.bottom() < origin.y + SPRITE_SIZE.y);
-                    poses.push((hat, ring));
+                    poses.push(hat);
                     output.drop_without_applying_deltas();
                 }
                 assert_eq!(poses[0], poses[2]);
                 assert_eq!(poses[0], poses[4]);
                 assert_eq!(poses[1], poses[3]);
-                assert_eq!(poses[1].0.top(), poses[0].0.top() - SCALE);
-                assert_eq!(poses[1].1, poses[0].1);
+                assert_eq!(poses[1].top(), poses[0].top() - SCALE);
                 faces.push(poses);
             }
             for (right, left) in faces[0].iter().zip(&faces[1]) {
-                for (a, b) in [(right.0, left.0), (right.1, left.1)] {
-                    assert_eq!(a.left() + b.right(), 80.0 + SPRITE_SIZE.x);
-                    assert_eq!(a.top(), b.top());
-                }
+                assert_eq!(right.left() + left.right(), 80.0 + SPRITE_SIZE.x);
+                assert_eq!(right.top(), left.top());
             }
         }
     }

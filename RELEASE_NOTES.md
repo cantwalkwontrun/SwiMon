@@ -1,6 +1,6 @@
 <div lang="en-GB">
 
-# SwiMon 1.2.0
+# SwiMon 1.2.1
 
 Monitor Switcher is now **SwiMon**. Switch monitor profiles on Windows 10
 and Windows 11 (x64) using your existing profiles and preferences.
@@ -26,7 +26,7 @@ for settings and profiles. Update any shortcuts that point to the old executable
 - The hippo's riverbank now follows sunrise and sunset offline using your
   Windows time zone. Preview day or night in Settings, or enter a nearby
   town's coordinates for closer timings. Reeds sway in the breeze and
-  falling pixels reveal the new scene. Watch for the top hat and monocle.
+  falling pixels reveal the new scene. Watch for the hippo tipping his top hat.
 - Stronger checks for duplicate monitor identities and missing display modes,
   and safer settings backups if a file is locked.
 - Updated the JSON parser to `serde_json` 1.0.157.

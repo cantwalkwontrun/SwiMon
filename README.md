@@ -2,22 +2,24 @@
 lang: en-GB
 ---
 
-# Monitor Switcher
+# SwiMon
 
 Switch named monitor profiles on 64-bit Windows 10 and Windows 11. The icon,
-licences, fallback fonts and application runtime are bundled in **MonitorSwitcher.exe**.
+licences, fallback fonts and application runtime are bundled in **SwiMon.exe**.
 The interface uses Windows' installed Segoe UI when available.
 No installer, .NET, WebView2 or external monitor utility is required. Windows
 supplies its standard libraries and your graphics driver.
 
 ## Download
 
-[**Download MonitorSwitcher.exe — Windows x64**](https://github.com/cantwalkwontrun/monitor-switcher-rust/releases/latest/download/MonitorSwitcher.exe)
+[**Download SwiMon.exe for Windows x64**](https://github.com/cantwalkwontrun/monitor-switcher-rust/releases/latest/download/SwiMon.exe)
 
 Save the executable in a permanent folder and open it. There is nothing to
 install. To update, choose **Exit** from the old app's tray menu before replacing
 the executable. Closing its window alone normally leaves it running in the tray.
-Keep `%APPDATA%\WorkMonitorSwitcher` to retain your profiles and preferences.
+Upgrading from Monitor Switcher? If you used **Start with Windows**, turn it
+off in the old app before exiting, then enable it in SwiMon. Both versions
+use `%APPDATA%\WorkMonitorSwitcher` for profiles and preferences.
 
 [Release notes and SHA-256 checksums](https://github.com/cantwalkwontrun/monitor-switcher-rust/releases/latest)
 are available alongside each download. Builds are unsigned, so Windows may show
@@ -64,12 +66,22 @@ reopen the app or exit. Exit waits for an active display transaction to finish.
 Use **Turn off displays** to put the displays to sleep after a two-second
 countdown; mouse or keyboard input wakes them without changing the monitor set.
 A small pixel hippo stays in the footer on every tab, including when no status
-message is shown. It reacts to tab changes, dialogues, ongoing operations,
+message is shown. Its riverbank follows sunrise and sunset independently of the
+app theme. By default a representative city in the current Windows time zone
+is used. Fixed offsets and unrecognised zones use 06:00–18:00 local time.
+For closer timings, open **Settings → Riverbank sunrise and sunset**, clear
+**Follow Windows time zone**, enter a nearby town’s latitude and longitude,
+then save. The solar estimate uses UTC
+and the [NOAA solar equations](https://gml.noaa.gov/grad/solcalc/solareqns.PDF)
+offline. Only manually entered coordinates are saved locally. **Preview day / night** briefly
+shows the opposite scene. Falling pixels reveal the new scene and occasional
+breezes move the reeds. With Windows animation effects off, scenes switch
+instantly and reeds stay still. The hippo reacts to tab changes, dialogues, ongoing operations,
 successful saves and errors, and looks surprised during the display-off
 countdown. Animation pauses in the tray and after display sleep until keyboard
 or mouse input reaches the window. While idle, it often jumps or grazes, sometimes
-bumps into a side and rarely catches cartoon fire. Smoking and fictional drug
-use followed by a dazed pose each have a 22% chance per idle-event roll.
+bumps into a side and rarely catches cartoon fire. Smoking and appearing in a
+top hat and monocle each have a 22% chance per idle-event roll.
 Toilet humour and the smoking-to-fire sequence are rarer. All antics are enabled with no off
 switch. They are visual only, use visible idle time, and yield to app reactions.
 The tray menu also provides **Turn off all displays** for the same sleep action.
@@ -144,7 +156,7 @@ application itself does not perform this query.
 Read-only hardware inspection, without importing settings or changing displays:
 
 ```powershell
-.\dist\MonitorSwitcher.exe --inspect --output .\.build\monitor-inspection.json
+.\dist\SwiMon.exe --inspect --output .\.build\monitor-inspection.json
 ```
 
 No display changes are executed by the automated tests. Actual switching,
@@ -164,7 +176,7 @@ preserved: an older app will not replace them with its older backup.
 
 ## Licence and unsigned builds
 
-GPL-3.0-only. Copyright © 2026 Monitor Switcher contributors.
+GPL-3.0-only. Copyright © 2026 SwiMon contributors.
 Third-party licences and the GPL are
 embedded and available in Settings. The native backend uses Windows display
 APIs directly and can import compatible native profiles from earlier versions.

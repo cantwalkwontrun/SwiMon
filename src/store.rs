@@ -3,14 +3,17 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::{self, Write},
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 use windows_sys::Win32::Storage::FileSystem::{
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 pub fn data_dir() -> PathBuf {
     std::env::var_os("APPDATA")
@@ -59,6 +62,30 @@ fn parse_settings(contents: &str) -> AppResult<Settings> {
         }
         settings.version = 2;
     }
+    for profile in &mut settings.profiles {
+        profile.primary = profile.primary.as_deref().map(key);
+    }
+    let canonical_if_physical = |path: String| if strong_path(&path) { key(&path) } else { path };
+    let mut aliases = BTreeMap::new();
+    for (path, alias) in settings.aliases {
+        if alias.trim().is_empty() {
+            continue;
+        }
+        if let Some(previous) = aliases.insert(canonical_if_physical(path), alias.clone())
+            && previous != alias
+        {
+            return Err("Settings contain conflicting aliases for the same monitor.".into());
+        }
+    }
+    settings.aliases = aliases;
+    let mut ordered = BTreeSet::new();
+    settings.order = settings
+        .order
+        .into_iter()
+        .map(canonical_if_physical)
+        .filter(|path| ordered.insert(path.clone()))
+        .collect();
+    settings.fallback = settings.fallback.map(canonical_if_physical);
     settings.validate()?;
     Ok(settings)
 }
@@ -82,8 +109,8 @@ pub fn load(dir: &Path) -> AppResult<(Settings, String)> {
             .and_then(|contents| parse_settings(&contents))
         {
             Ok(s) => Ok((s, format!("Recovered settings from backup: {e}"))),
-            Err(_) => Err(format!(
-                "Unable to read settings: {e}. Original files were preserved."
+            Err(backup) => Err(format!(
+                "Unable to read settings: {e}. Backup: {backup}. Original files were preserved."
             )),
         },
     }
@@ -95,9 +122,9 @@ pub fn save(dir: &Path, settings: &Settings) -> AppResult<()> {
     let path = dir.join("settings.json");
     check_primary_size(&path)?;
     let previous = if path.exists() {
-        match read_utf8(&path) {
+        match fs::read_to_string(&path) {
             Ok(contents) => {
-                supported_version(&contents)?;
+                supported_version(contents.trim_start_matches('\u{feff}'))?;
                 Some(contents)
             }
             // Invalid UTF-8 is corruption, not a valid future JSON schema.
@@ -108,41 +135,58 @@ pub fn save(dir: &Path, settings: &Settings) -> AppResult<()> {
     } else {
         None
     };
-    let stage = dir.join("settings.json.pending");
     let bytes = serde_json::to_vec_pretty(settings).map_err(|e| e.to_string())?;
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err("Settings exceed 2 MiB; the previous settings were preserved.".into());
     }
-    use std::io::Write;
-    let mut file = fs::File::create(&stage).map_err(|e| e.to_string())?;
-    file.write_all(&bytes)
-        .and_then(|_| file.sync_all())
-        .map_err(|e| e.to_string())?;
-    drop(file);
     // Never replace the last good backup with corrupt settings.
-    if previous.is_some_and(|contents| parse_settings(&contents).is_ok()) {
-        fs::copy(&path, dir.join("settings.json.bak")).map_err(|e| e.to_string())?;
+    if let Some(contents) =
+        previous.filter(|contents| parse_settings(contents.trim_start_matches('\u{feff}')).is_ok())
+    {
+        atomic_write(&dir.join("settings.json.bak"), contents.as_bytes())
+            .map_err(|e| format!("Unable to preserve the settings backup: {e}"))?;
     }
+    atomic_write(&path, &bytes).map_err(|e| format!("Unable to atomically save settings: {e}"))
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".{}.{}.pending", std::process::id(), sequence));
+    let stage = PathBuf::from(name);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&stage)?;
+    let written = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
     let wide = |p: &Path| {
         p.as_os_str()
             .encode_wide()
             .chain(Some(0))
             .collect::<Vec<_>>()
     };
-    if unsafe {
-        MoveFileExW(
-            wide(&stage).as_ptr(),
-            wide(&path).as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    } == 0
-    {
-        return Err(format!(
-            "Unable to atomically save settings: {}",
-            std::io::Error::last_os_error()
-        ));
+    let result = written.and_then(|()| {
+        let source = wide(&stage);
+        let target = wide(path);
+        // SAFETY: Both buffers are NUL-terminated and outlive the synchronous call.
+        if unsafe {
+            MoveFileExW(
+                source.as_ptr(),
+                target.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        } == 0
+        {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&stage);
     }
-    Ok(())
+    result
 }
 
 pub fn parse_profile(contents: &str) -> AppResult<BTreeSet<String>> {
@@ -152,10 +196,10 @@ pub fn parse_profile(contents: &str) -> AppResult<BTreeSet<String>> {
         if line == "NativeProfileVersion=1" {
             version = true;
         }
-        if let Some(p) = line.strip_prefix("MonitorDevicePath=") {
-            if !strong_path(p) || !targets.insert(key(p)) {
-                return Err("Profile has a missing or duplicate native target identity.".into());
-            }
+        if let Some(p) = line.strip_prefix("MonitorDevicePath=")
+            && (!strong_path(p) || !targets.insert(key(p)))
+        {
+            return Err("Profile has a missing or duplicate native target identity.".into());
         }
     }
     if !version || targets.is_empty() {
@@ -219,44 +263,44 @@ pub fn import_legacy(legacy: &Path) -> AppResult<(Settings, String)> {
             Err(e) => warnings.push(format!("Could not import {name}: {e}")),
         }
     }
-    if let Ok(text) = read(&legacy.join("monitor-aliases.json")) {
-        if let Ok(aliases) = serde_json::from_str::<BTreeMap<String, Value>>(&text) {
-            let mut order = Vec::new();
-            for alias in aliases.values() {
-                let Some(path) = alias["LastNativeTargetPath"]
-                    .as_str()
-                    .filter(|p| strong_path(p))
-                else {
-                    continue;
-                };
-                let path = key(path);
-                if let Some(name) = alias["Name"].as_str() {
-                    settings.aliases.insert(path.clone(), name.to_owned());
-                }
-                order.push((
-                    alias["PreferredOrder"].as_i64().unwrap_or(i64::MAX),
-                    path.clone(),
-                ));
-                if alias["IsFallbackPrimary"].as_bool() == Some(true) {
-                    settings.fallback = Some(path);
-                }
-            }
-            order.sort();
-            settings.order = order.into_iter().map(|(_, p)| p).collect();
-        }
-    }
-    if let Ok(text) = read(&legacy.join("ui-settings.json")) {
-        if let Ok(ui) = serde_json::from_str::<Value>(&text) {
-            settings.selected = ui["SelectedLayoutProfile"]
+    if let Ok(text) = read(&legacy.join("monitor-aliases.json"))
+        && let Ok(aliases) = serde_json::from_str::<BTreeMap<String, Value>>(&text)
+    {
+        let mut order = Vec::new();
+        for alias in aliases.values() {
+            let Some(path) = alias["LastNativeTargetPath"]
                 .as_str()
-                .unwrap_or("Default")
-                .to_owned();
-            settings.preferences.dark = ui["DarkMode"].as_bool().unwrap_or(true);
-            settings.preferences.always_on_top = ui["AlwaysOnTop"].as_bool().unwrap_or(false);
-            settings.preferences.minimise_to_tray = ui["MinimizeToTray"].as_bool().unwrap_or(true);
-            settings.preferences.confirm_disabling =
-                ui["ConfirmBeforeDisable"].as_bool().unwrap_or(true);
+                .filter(|p| strong_path(p))
+            else {
+                continue;
+            };
+            let path = key(path);
+            if let Some(name) = alias["Name"].as_str() {
+                settings.aliases.insert(path.clone(), name.to_owned());
+            }
+            order.push((
+                alias["PreferredOrder"].as_i64().unwrap_or(i64::MAX),
+                path.clone(),
+            ));
+            if alias["IsFallbackPrimary"].as_bool() == Some(true) {
+                settings.fallback = Some(path);
+            }
         }
+        order.sort();
+        settings.order = order.into_iter().map(|(_, p)| p).collect();
+    }
+    if let Ok(text) = read(&legacy.join("ui-settings.json"))
+        && let Ok(ui) = serde_json::from_str::<Value>(&text)
+    {
+        settings.selected = ui["SelectedLayoutProfile"]
+            .as_str()
+            .unwrap_or("Default")
+            .to_owned();
+        settings.preferences.dark = ui["DarkMode"].as_bool().unwrap_or(true);
+        settings.preferences.always_on_top = ui["AlwaysOnTop"].as_bool().unwrap_or(false);
+        settings.preferences.minimise_to_tray = ui["MinimizeToTray"].as_bool().unwrap_or(true);
+        settings.preferences.confirm_disabling =
+            ui["ConfirmBeforeDisable"].as_bool().unwrap_or(true);
     }
     if !settings
         .profiles
@@ -285,6 +329,14 @@ pub fn import_legacy(legacy: &Path) -> AppResult<(Settings, String)> {
     ))
 }
 
+pub fn read_diagnostics(dir: &Path) -> AppResult<String> {
+    match fs::read_to_string(dir.join("diagnostics.log")) {
+        Ok(log) => Ok(log),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(format!("Unable to read diagnostics: {error}")),
+    }
+}
+
 pub fn log(dir: &Path, message: &str) {
     let _ = fs::create_dir_all(dir);
     let path = dir.join("diagnostics.log");
@@ -304,6 +356,77 @@ pub fn log(dir: &Path, message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn loaded_monitor_identities_are_canonical_and_duplicate_targets_are_rejected() {
+        let native = r"\\?\DISPLAY#MODEL#A#{GUID}";
+        let lower = format!(" \"{}\" ", native.to_ascii_lowercase());
+        let settings_json = |targets| {
+            serde_json::json!({
+                "version": 2, "selected": "Example",
+                "profiles": [{"name": "Example", "targets": targets, "primary": lower}],
+                "aliases": { (lower.clone()): "Example display" },
+                "order": [lower, native],
+                "fallback": lower,
+            })
+        };
+        let settings = parse_settings(&settings_json(vec![&lower]).to_string()).unwrap();
+        let profile = settings.profile().unwrap();
+        assert_eq!(profile.targets, BTreeSet::from([native.to_owned()]));
+        assert_eq!(profile.primary.as_deref(), Some(native));
+        assert_eq!(settings.aliases[native], "Example display");
+        assert_eq!(settings.order, [native]);
+        assert_eq!(settings.fallback.as_deref(), Some(native));
+        let canonical = native.to_owned();
+        for repeated in [vec![&lower, &canonical], vec![&canonical, &canonical]] {
+            assert!(
+                parse_settings(&settings_json(repeated).to_string())
+                    .unwrap_err()
+                    .contains("duplicate")
+            );
+        }
+    }
+
+    #[test]
+    fn a_locked_backup_leaves_both_existing_files_untouched() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "monitor-locked-backup-test-{}-{}",
+            std::process::id(),
+            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        let original = Settings::default();
+        save(&dir, &original).unwrap();
+        save(&dir, &original).unwrap();
+        let path = dir.join("settings.json");
+        let backup = dir.join("settings.json.bak");
+        let primary_bytes = fs::read(&path).unwrap();
+        let backup_bytes = fs::read(&backup).unwrap();
+        let pin = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&backup)
+            .unwrap();
+        let updated = Settings {
+            selected: "Next".into(),
+            ..original
+        };
+        assert!(
+            save(&dir, &updated)
+                .unwrap_err()
+                .contains("settings backup")
+        );
+        assert_eq!(fs::read(&path).unwrap(), primary_bytes);
+        assert_eq!(fs::read(&backup).unwrap(), backup_bytes);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        drop(pin);
+        save(&dir, &updated).unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), primary_bytes);
+        fs::remove_file(&backup).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(&dir).unwrap();
+    }
+
     #[test]
     fn v1_settings_migrate_without_inventing_a_primary() {
         let old = r#"{"version":1,"selected":"Work","profiles":[{"name":"Work","targets":["\\\\?\\DISPLAY#MODEL#A#{GUID}"]}]}"#;

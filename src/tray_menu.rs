@@ -97,7 +97,7 @@ fn items(state: &State) -> Vec<Item> {
         })
         .collect::<Vec<_>>();
     let mut result = vec![
-        Item::action("Open Monitor Switcher", TrayEvent::Show, true),
+        Item::action("Open SwiMon", TrayEvent::Show, true),
         Item {
             label: "Profiles".into(),
             event: None,
@@ -212,6 +212,7 @@ impl Row {
 struct Menu {
     root: HMENU,
     // Boxes keep the item-data pointers stable until DestroyMenu has completed.
+    #[allow(clippy::vec_box)]
     rows: Vec<Box<Row>>,
     events: Vec<Option<TrayEvent>>,
     font: HFONT,
@@ -240,8 +241,10 @@ impl Menu {
     fn new(hwnd: HWND, state: &State) -> AppResult<Self> {
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
         let palette = Palette::new(state.settings.preferences.dark);
-        let mut metrics = NONCLIENTMETRICSW::default();
-        metrics.cbSize = size_of::<NONCLIENTMETRICSW>() as u32;
+        let mut metrics = NONCLIENTMETRICSW {
+            cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
+            ..Default::default()
+        };
         let font = unsafe {
             if SystemParametersInfoForDpi(
                 SPI_GETNONCLIENTMETRICS,
@@ -356,7 +359,12 @@ pub fn show(hwnd: HWND) -> AppResult<Option<TrayEvent>> {
         .unwrap_or_default();
     let mut point = POINT::default();
     unsafe {
-        GetCursorPos(&mut point);
+        if GetCursorPos(&mut point) == 0 {
+            return Err(format!(
+                "Could not locate the notification-area menu: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
         // Move only the invisible menu owner so DPI measurement follows the
         // monitor whose notification area was clicked.
         SetWindowPos(
@@ -387,7 +395,9 @@ pub fn show(hwnd: HWND) -> AppResult<Option<TrayEvent>> {
     Ok(menu.events.get(choice as usize).cloned().flatten())
 }
 
-// Windows sends these messages only while Menu owns the boxed Row pointers.
+/// # Safety
+/// `lp` must be the live, aligned and exclusively writable pointer supplied
+/// with `WM_MEASUREITEM`. Menu item data must be a live `Row` owned by our menu.
 pub unsafe fn measure(hwnd: HWND, lp: LPARAM) -> bool {
     let info = unsafe { &mut *(lp as *mut MEASUREITEMSTRUCT) };
     if info.CtlType != ODT_MENU || info.itemData == 0 {
@@ -419,6 +429,9 @@ pub unsafe fn measure(hwnd: HWND, lp: LPARAM) -> bool {
     true
 }
 
+/// # Safety
+/// `lp` must be the live, aligned pointer supplied with `WM_DRAWITEM`.
+/// Menu item data must be a live `Row` owned by our menu.
 pub unsafe fn draw(lp: LPARAM) -> bool {
     let info = unsafe { &*(lp as *const DRAWITEMSTRUCT) };
     if info.CtlType != ODT_MENU || info.itemData == 0 {
@@ -529,7 +542,7 @@ mod tests {
             assert_ne!(unsafe { GetMenuItemInfoW(menu.root, 0, 1, &mut info) }, 0);
             assert_eq!(
                 String::from_utf16(&text[..info.cch as usize]).unwrap(),
-                "Open Monitor Switcher"
+                "Open SwiMon"
             );
             let mut measurement = MEASUREITEMSTRUCT {
                 CtlType: ODT_MENU,

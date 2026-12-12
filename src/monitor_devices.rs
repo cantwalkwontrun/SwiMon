@@ -50,8 +50,10 @@ pub fn present_paths() -> AppResult<BTreeSet<String>> {
     let devices = DeviceSet(devices);
     let mut paths = BTreeSet::new();
     for index in 0..16384 {
-        let mut interface = SP_DEVICE_INTERFACE_DATA::default();
-        interface.cbSize = size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
+        let mut interface = SP_DEVICE_INTERFACE_DATA {
+            cbSize: size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
+            ..Default::default()
+        };
         if unsafe {
             SetupDiEnumDeviceInterfaces(
                 devices.0,

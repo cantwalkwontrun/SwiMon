@@ -8,9 +8,9 @@ if (-not (Test-Path -LiteralPath $SourceExecutable -PathType Leaf)) {
     throw 'The built executable is missing; output files were not changed.'
 }
 New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
-$executable = Join-Path $OutputDirectory 'MonitorSwitcher.exe'
+$executable = Join-Path $OutputDirectory 'SwiMon.exe'
 Copy-Item -LiteralPath $SourceExecutable -Destination $executable
 $hash = Get-FileHash -LiteralPath $executable -Algorithm SHA256
-$manifest = "# Language: en-GB`n$($hash.Hash)  MonitorSwitcher.exe`n"
+$manifest = "# Language: en-GB`n$($hash.Hash)  SwiMon.exe`n"
 [IO.File]::WriteAllText((Join-Path $OutputDirectory 'SHA256SUMS.txt'), $manifest, [Text.UTF8Encoding]::new($false))
 $hash

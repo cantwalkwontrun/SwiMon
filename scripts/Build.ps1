@@ -22,7 +22,7 @@ try {
         & (Join-Path $ToolchainBin 'cargo.exe') build --release --locked
         if ($LASTEXITCODE -ne 0) { throw 'Release build failed.' }
         & (Join-Path $PSScriptRoot 'Write-BuildOutput.ps1') `
-            -SourceExecutable (Join-Path $projectRoot 'target\x86_64-pc-windows-msvc\release\MonitorSwitcher.exe') `
+            -SourceExecutable (Join-Path $projectRoot 'target\x86_64-pc-windows-msvc\release\SwiMon.exe') `
             -OutputDirectory (Join-Path $projectRoot 'dist')
     }
 } finally {

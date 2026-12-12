@@ -1,4 +1,5 @@
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+mod icon;
 use std::{
     ptr,
     sync::{
@@ -40,7 +41,7 @@ struct NativeState {
     owner_window: isize,
 }
 static NATIVE_STATE: Mutex<Option<NativeState>> = Mutex::new(None);
-static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
+static TASKBAR_CREATED: OnceLock<std::num::NonZeroU32> = OnceLock::new();
 static ICON_AVAILABLE: AtomicBool = AtomicBool::new(false);
 static REGISTRATION_RESET: AtomicBool = AtomicBool::new(false);
 static DISPLAY_CHANGED: AtomicBool = AtomicBool::new(false);
@@ -91,21 +92,34 @@ fn send(event: TrayEvent) {
     }
 }
 
-fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
-    let mut data = NOTIFYICONDATAW::default();
-    data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-    data.hWnd = hwnd;
-    data.uID = 1;
-    data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-    data.uCallbackMessage = CALLBACK;
-    data.hIcon = unsafe { LoadIconW(GetModuleHandleW(ptr::null()), 1usize as *const u16) };
-    let tip: Vec<_> = "Monitor Switcher".encode_utf16().collect();
+fn icon_data(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
+    let mut data = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+        uCallbackMessage: CALLBACK,
+        hIcon: icon,
+        ..Default::default()
+    };
+    let tip: Vec<_> = "SwiMon".encode_utf16().collect();
     data.szTip[..tip.len()].copy_from_slice(&tip);
     data
 }
 
+fn notify_icon(hwnd: HWND, action: NOTIFY_ICON_MESSAGE) -> bool {
+    let tray_icon = icon::TrayIcon::new();
+    // The fallback is a shared resource, not owned by TrayIcon.
+    let handle = tray_icon.as_ref().map_or_else(
+        || unsafe { LoadIconW(GetModuleHandleW(ptr::null()), ptr::without_provenance(1)) },
+        |icon| icon.0,
+    );
+    // Explorer copies the icon during this call, before tray_icon is dropped.
+    !handle.is_null() && unsafe { Shell_NotifyIconW(action, &icon_data(hwnd, handle)) != 0 }
+}
+
 fn register_icon(hwnd: HWND) -> bool {
-    unsafe { Shell_NotifyIconW(NIM_ADD, &icon_data(hwnd)) != 0 }
+    notify_icon(hwnd, NIM_ADD)
 }
 
 unsafe fn is_display_change(msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
@@ -146,6 +160,12 @@ fn notify_display_change() {
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_SETTINGCHANGE {
+        crate::theme::refresh_client_animations();
+    }
+    if msg == WM_DPICHANGED && ICON_AVAILABLE.load(Ordering::Acquire) {
+        notify_icon(hwnd, NIM_MODIFY);
+    }
     if unsafe { is_display_change(msg, wp, lp) } {
         notify_display_change();
     }
@@ -161,7 +181,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     }
     if TASKBAR_CREATED
         .get()
-        .is_some_and(|message| *message != 0 && *message == msg)
+        .is_some_and(|message| message.get() == msg)
     {
         let available = register_icon(hwnd);
         ICON_AVAILABLE.store(available, Ordering::Release);
@@ -248,7 +268,7 @@ impl Registration {
             TrayStatus::Restored
         } else {
             TrayStatus::Unavailable(
-                "The notification-area icon is unavailable. The window will remain open while registration is retried for up to three minutes. Restart Monitor Switcher if the icon does not return."
+                "The notification-area icon is unavailable. The window will remain open while registration is retried for up to three minutes. Restart SwiMon if the icon does not return."
                     .into(),
             )
         })
@@ -281,19 +301,29 @@ impl Tray {
             if native_state().is_some() {
                 return Err("The notification-area window is already initialised.".into());
             }
-            let _ = TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
+            if TASKBAR_CREATED.get().is_none() {
+                let message =
+                    std::num::NonZeroU32::new(RegisterWindowMessageW(w!("TaskbarCreated")))
+                        .ok_or_else(|| {
+                            format!(
+                                "The notification area could not listen for Explorer restarts: {}",
+                                std::io::Error::last_os_error()
+                            )
+                        })?;
+                let _ = TASKBAR_CREATED.set(message);
+            }
             let module = GetModuleHandleW(ptr::null());
             let class = WNDCLASSW {
                 lpfnWndProc: Some(proc),
                 hInstance: module,
-                lpszClassName: w!("MonitorSwitcherTray"),
+                lpszClassName: w!("SwiMonTray"),
                 ..Default::default()
             };
             RegisterClassW(&class);
             let hwnd = CreateWindowExW(
                 0,
                 class.lpszClassName,
-                w!("Monitor Switcher"),
+                w!("SwiMon"),
                 0,
                 0,
                 0,
@@ -320,10 +350,12 @@ impl Tray {
             ICON_AVAILABLE.store(available, Ordering::Release);
             REGISTRATION_RESET.store(false, Ordering::Release);
             DISPLAY_CHANGED.store(false, Ordering::Release);
-            let mut filter = DEV_BROADCAST_DEVICEINTERFACE_W::default();
-            filter.dbcc_size = std::mem::size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32;
-            filter.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
-            filter.dbcc_classguid = GUID_DEVINTERFACE_MONITOR;
+            let filter = DEV_BROADCAST_DEVICEINTERFACE_W {
+                dbcc_size: std::mem::size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32,
+                dbcc_devicetype: DBT_DEVTYP_DEVICEINTERFACE,
+                dbcc_classguid: GUID_DEVINTERFACE_MONITOR,
+                ..Default::default()
+            };
             let display_notification = RegisterDeviceNotificationW(
                 hwnd,
                 ptr::addr_of!(filter).cast(),
@@ -398,19 +430,18 @@ pub struct Instance(HANDLE);
 impl Instance {
     pub fn acquire() -> Result<Option<Self>, String> {
         unsafe {
+            // Share the legacy lock so an older copy cannot switch displays concurrently.
             let handle = CreateMutexW(ptr::null(), 0, w!("Local\\MonitorSwitcherDesktop"));
             if handle.is_null() {
                 return Err("Could not acquire the application instance lock.".into());
             }
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 CloseHandle(handle);
-                let window = FindWindowW(w!("MonitorSwitcherTray"), w!("Monitor Switcher"));
+                let window = FindWindowW(w!("SwiMonTray"), w!("SwiMon"));
                 if !window.is_null() && PostMessageW(window, SHOW, 0, 0) != 0 {
                     return Ok(None);
                 }
-                return Err(
-                    "Monitor Switcher is already running. Open its notification-area icon.".into(),
-                );
+                return Err("SwiMon is already running. Open its notification-area icon.".into());
             }
             Ok(Some(Self(handle)))
         }
@@ -439,10 +470,12 @@ mod tests {
                 )
             }
         }
-        let mut device = DEV_BROADCAST_DEVICEINTERFACE_W::default();
-        device.dbcc_size = std::mem::size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32;
-        device.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
-        device.dbcc_classguid = GUID_DEVINTERFACE_MONITOR;
+        let mut device = DEV_BROADCAST_DEVICEINTERFACE_W {
+            dbcc_size: std::mem::size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32,
+            dbcc_devicetype: DBT_DEVTYP_DEVICEINTERFACE,
+            dbcc_classguid: GUID_DEVINTERFACE_MONITOR,
+            ..Default::default()
+        };
         let pointer = ptr::addr_of!(device) as LPARAM;
         assert!(unsafe { is_display_change(WM_DISPLAYCHANGE, 0, 0) });
         assert!(unsafe { is_display_change(WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC as _, 0) });

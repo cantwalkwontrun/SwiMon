@@ -7,7 +7,7 @@ $output = Join-Path $fixture 'output with spaces'
 New-Item -ItemType Directory -Path $output -Force | Out-Null
 $source = Join-Path $fixture 'synthetic.exe'
 $writer = Join-Path $PSScriptRoot 'Write-BuildOutput.ps1'
-$executable = Join-Path $output 'MonitorSwitcher.exe'
+$executable = Join-Path $output 'SwiMon.exe'
 $checksum = Join-Path $output 'SHA256SUMS.txt'
 $encoding = [Text.UTF8Encoding]::new($false)
 
@@ -16,7 +16,7 @@ function Assert-Output([string]$ExpectedHash) {
         throw 'The packaged executable does not match the synthetic input.'
     }
     $contents = [IO.File]::ReadAllText($checksum)
-    if ($contents -cne "# Language: en-GB`n$ExpectedHash  MonitorSwitcher.exe`n") {
+    if ($contents -cne "# Language: en-GB`n$ExpectedHash  SwiMon.exe`n") {
         throw 'The generated checksum or language metadata does not match the executable.'
     }
 }

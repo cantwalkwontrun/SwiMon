@@ -1,35 +1,35 @@
 <div lang="en-GB">
 
-# Monitor Switcher 1.1.1
+# SwiMon 1.2.0
 
-Monitor profiles and display controls for Windows 10 and Windows 11 (x64).
+Monitor Switcher is now **SwiMon**. Switch monitor profiles on Windows 10
+and Windows 11 (x64) using your existing profiles and preferences.
 
 ## Download and run
 
-Download **MonitorSwitcher.exe**, save it in a permanent folder and open it.
+Download **SwiMon.exe**, save it in a permanent folder and open it.
 No installer, .NET runtime, WebView2 or NirSoft monitor tool is required.
 The icon, fallback fonts, application runtime and licence texts are embedded.
 The app uses Segoe UI when available. Windows supplies the system libraries and
 graphics driver.
 
-If an older version is running, choose **Exit** from its notification-area menu
-before replacing it. Compatible profiles and preferences are retained locally
-in `%APPDATA%\WorkMonitorSwitcher`.
+**Upgrading?** If you used **Start with Windows**, turn it off in Monitor
+Switcher first. Choose **Exit** from its tray menu, open **SwiMon.exe** and
+re-enable startup if needed. Both versions use `%APPDATA%\WorkMonitorSwitcher`
+for settings and profiles. Update any shortcuts that point to the old executable.
 
 ## What's new
 
-- The monitor diagram uses saved names or model names, so temporary Windows
-  display source numbers no longer appear as monitor names after reconnection.
-  Those IDs remain available under expanded monitor information.
-- The diagram scales with each monitor's desktop dimensions and orientation.
-  Monitor cards support drag handles and up/down buttons, and reflow into columns
-  as monitors are added. The window fits its contents within the screen.
-- Monitor detection now uses Windows display-change notifications when
-  available, rather than frequent background scans. Full route searches are
-  reserved for explicit display changes.
-- Updated the tabs, buttons, dropdowns and monitor details, and added an
-  animated pixel hippo to the footer. The animation is always enabled and
-  includes cartoon smoking and drug-use references.
+- New widescreen pixel-art app icon and a dedicated tray icon that fills
+  the available space at different Windows display scales.
+- Flatter navigation tabs, refreshed backgrounds and clearer diagnostics.
+- The hippo's riverbank now follows sunrise and sunset offline using your
+  Windows time zone. Preview day or night in Settings, or enter a nearby
+  town's coordinates for closer timings. Reeds sway in the breeze and
+  falling pixels reveal the new scene. Watch for the top hat and monocle.
+- Stronger checks for duplicate monitor identities and missing display modes,
+  and safer settings backups if a file is locked.
+- Updated the JSON parser to `serde_json` 1.0.157.
 
 Windows Display Settings remains authoritative for arrangement, orientation and
 resolution. Profiles select enabled monitors and optionally a main display;

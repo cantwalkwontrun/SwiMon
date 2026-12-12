@@ -1,4 +1,7 @@
 //! A tiny code-drawn footer hippo. No assets, threads or background timers.
+mod riverbank;
+mod sun;
+
 use crate::hippo_antics::{Antic, Antics, Playing};
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 use std::time::{Duration, Instant};
@@ -6,11 +9,19 @@ use std::time::{Duration, Instant};
 const FRAME_INTERVAL: Duration = Duration::from_millis(100);
 const SCALE: f32 = 2.0;
 const SPRITE_HEIGHT: f32 = 26.0;
-pub(crate) const FOOTER_LANE_HEIGHT: u32 = 72;
+pub(crate) const FOOTER_LANE_HEIGHT: u32 = riverbank::HEIGHT as u32 * SCALE as u32;
 const SPRITE_WIDTH: f32 = 38.0;
 const SPRITE_SIZE: Vec2 = Vec2::new(SPRITE_WIDTH * SCALE, SPRITE_HEIGHT * SCALE);
 const HIPPO_OUTLINE: Color32 = Color32::from_rgb(60, 60, 86);
+const MOUTH_INTERIOR: Color32 = Color32::from_rgb(93, 44, 61);
+const IVORY: Color32 = Color32::from_rgb(255, 237, 182);
+const GRASS: Color32 = Color32::from_rgb(82, 153, 73);
 pub(crate) const HIPPO_BODY: Color32 = Color32::from_rgb(155, 162, 187);
+const HAT_OUTLINE: Color32 = Color32::from_rgb(24, 29, 43);
+const HAT_CROWN: Color32 = Color32::from_rgb(57, 64, 85);
+const HAT_HIGHLIGHT: Color32 = Color32::from_rgb(128, 142, 165);
+const HAT_BAND: Color32 = Color32::from_rgb(173, 91, 110);
+const MONOCLE_GOLD: Color32 = Color32::from_rgb(255, 218, 128);
 const REACTION_DURATION: Duration = Duration::from_millis(2500);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -22,7 +33,6 @@ pub enum Mood {
     Happy,
     Worried,
     Surprised,
-    Dazed,
 }
 
 #[derive(Default)]
@@ -32,13 +42,26 @@ pub struct Runner {
     sleeping: bool,
     reaction: Option<(Mood, Instant)>,
     antics: Antics,
+    riverbank: riverbank::Riverbank,
+    sun: sun::Sun,
+    preview_until: Option<Instant>,
 }
 
 impl Runner {
+    pub fn reference_city(&self) -> Option<(&'static str, crate::model::RiverLocation)> {
+        self.sun.zone
+    }
+
+    pub fn preview_cycle(&mut self) {
+        self.preview_until = Some(Instant::now() + Duration::from_secs(4));
+    }
+
     pub fn pause_for_display_sleep(&mut self) {
+        self.preview_until = None;
         self.sleeping = true;
         self.last_time = None;
         self.antics.cancel();
+        self.riverbank.settle();
     }
 
     pub fn react(&mut self, mood: Mood) {
@@ -56,7 +79,12 @@ impl Runner {
         }
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, context: Mood) {
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        context: Mood,
+        location: Option<crate::model::RiverLocation>,
+    ) {
         let (time, visible, input) = ui.input(|input| {
             (
                 input.time,
@@ -89,8 +117,15 @@ impl Runner {
             ),
         );
         if !visible || !ui.is_rect_visible(lane) {
+            self.preview_until = None;
             self.last_time = None;
+            self.riverbank.settle();
             return;
+        }
+        // Some backends skip UI passes entirely for an obscured window. Don't
+        // resume an old gust halfway through after restoring it.
+        if self.last_time.is_some_and(|last| time - last > 1.0) {
+            self.riverbank.settle();
         }
         let elapsed = self
             .last_time
@@ -130,7 +165,23 @@ impl Runner {
         );
         let palette = crate::theme::Palette::new(ui.visuals().dark_mode);
         let painter = ui.painter().with_clip_rect(lane.intersect(ui.clip_rect()));
-        let stride = (time * 8.0) as u64 % 2 == 0;
+        if ui.input(|i| i.events.contains(&egui::Event::WindowFocused(true))) {
+            // Also pick up changes if the native notification-area window is unavailable.
+            crate::theme::refresh_client_animations();
+        }
+        let animating = !self.sleeping && mood != Mood::Surprised;
+        self.preview_until = self.preview_until.filter(|end| Instant::now() < *end);
+        let night = self.sun.night(location) ^ self.preview_until.is_some();
+        self.riverbank.paint(
+            &painter,
+            lane,
+            night,
+            elapsed,
+            animating
+                && ui.style().animation_time > 0.0
+                && crate::theme::client_animations_enabled(),
+        );
+        let stride = ((time * 8.0) as u64).is_multiple_of(2);
         draw_scene(
             &painter,
             origin,
@@ -140,13 +191,20 @@ impl Runner {
             self.antics.playing,
             palette,
         );
-        if !self.sleeping && mood != Mood::Surprised {
+        if animating {
             // egui subtracts the predicted rendering time from delayed repaints.
             let render_time = ui.input(|input| input.predicted_dt.max(0.0));
             ui.ctx()
                 .request_repaint_after(FRAME_INTERVAL + Duration::from_secs_f32(render_time));
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mouth {
+    Closed,
+    Chewing(u8),
+    Yawning(u8),
 }
 
 fn draw_scene(
@@ -158,8 +216,7 @@ fn draw_scene(
     playing: Option<Playing>,
     palette: crate::theme::Palette,
 ) {
-    let mut jaw = 0;
-    let mut roll = 1.0;
+    let mut mouth = Mouth::Closed;
     if let Some(active) = playing {
         let progress = active.progress();
         match active.kind {
@@ -168,11 +225,9 @@ fn draw_scene(
                 mood = Mood::Happy;
             }
             Antic::Graze => {
-                origin.y += if (active.elapsed * 5.0) as u32 % 2 == 0 {
-                    2.0
-                } else {
-                    0.0
-                };
+                if let Some(opening) = grazing_opening(active.elapsed) {
+                    mouth = Mouth::Chewing(opening);
+                }
                 stride = false;
             }
             Antic::Bump => {
@@ -181,69 +236,40 @@ fn draw_scene(
                 mood = Mood::Surprised;
             }
             Antic::Fire | Antic::SmokeFire => mood = Mood::Surprised,
-            Antic::Inject => {
-                mood = if spoon_visible(active.elapsed) {
-                    Mood::Curious
-                } else {
-                    Mood::Surprised
-                };
-                stride = false;
-            }
-            Antic::Drugged => {
-                roll = tumble_roll(active.elapsed);
-                origin.x += 6.0
-                    * (active.elapsed / 0.75).clamp(0.0, 1.0)
-                    * if facing_right { -1.0 } else { 1.0 };
-                mood = if roll >= 0.0 {
-                    Mood::Happy
-                } else {
-                    Mood::Dazed
-                };
+            Antic::Dapper => {
+                mood = Mood::Happy;
                 stride = false;
             }
             Antic::Smoke | Antic::Poop => stride = false,
             Antic::Yawn => {
-                jaw = yawn_opening(progress);
+                let opening = yawn_opening(progress);
+                if opening > 0 {
+                    mouth = Mouth::Yawning(opening);
+                }
                 mood = Mood::Curious;
                 stride = false;
             }
         }
     }
     origin = origin.round();
-    if roll != 1.0 {
-        draw_hippo_turned(
-            painter,
-            origin,
-            facing_right,
-            stride,
-            mood,
-            palette,
-            jaw,
-            roll,
-        );
-    } else if jaw == 0 {
+    if mouth == Mouth::Closed {
         draw_hippo(painter, origin, facing_right, stride, mood, palette);
     } else {
-        draw_hippo_pose(painter, origin, facing_right, stride, mood, palette, jaw);
+        draw_hippo_with_mouth(painter, origin, facing_right, stride, mood, palette, mouth);
     }
     if let Some(active) = playing {
         draw_props(painter, origin, facing_right, active, palette);
     }
 }
 
-fn spoon_visible(elapsed: f32) -> bool {
-    elapsed < 1.65
-}
-
-fn tumble_roll(elapsed: f32) -> f32 {
-    let falling = (elapsed / 0.75).clamp(0.0, 1.0);
-    let recovering = ((elapsed - 4.25) / 0.75).clamp(0.0, 1.0);
-    1.0 - 2.0 * falling + 2.0 * recovering
-}
-
 fn yawn_opening(progress: f32) -> u8 {
     let open = (progress / 0.32).min((1.0 - progress) / 0.30);
     (open.clamp(0.0, 1.0) * 9.0).round() as u8
+}
+
+fn grazing_opening(elapsed: f32) -> Option<u8> {
+    const CHEW: [Option<u8>; 6] = [None, Some(2), Some(3), Some(2), None, None];
+    CHEW[(elapsed * 10.0) as usize % CHEW.len()]
 }
 
 fn draw_props(
@@ -283,18 +309,14 @@ fn draw_props(
             }
         }
         Antic::Graze => {
-            let green = Color32::from_rgb(82, 153, 73);
             for x in [31.0, 34.0, 37.0] {
-                pixel(x, 21.0, 1.0, 3.0, green);
-                pixel(x - 1.0, 20.0, 1.0, 1.0, green);
+                pixel(x, 21.0, 1.0, 3.0, GRASS);
+                pixel(x - 1.0, 20.0, 1.0, 1.0, GRASS);
             }
-            pixel(
-                33.0,
-                if beat % 2 == 0 { 17.0 } else { 18.0 },
-                3.0,
-                1.0,
-                green,
-            );
+            let bite_height =
+                grazing_opening(active.elapsed).map_or(15.0, |jaw| 14.0 + f32::from(jaw));
+            pixel(35.0, bite_height, 3.0, 1.0, GRASS);
+            pixel(37.0, bite_height - 1.0, 1.0, 1.0, GRASS);
         }
         Antic::Smoke => {
             pixel(34.0, 15.0, 4.0, 1.0, Color32::from_gray(224));
@@ -304,45 +326,30 @@ fn draw_props(
                 pixel(36.0 - index as f32, 12.0 - rise, 2.0, 2.0, palette.muted);
             }
         }
-        Antic::Inject if spoon_visible(active.elapsed) => {
-            let steel = Color32::from_rgb(225, 234, 247);
-            // The handle crosses the near front foot; the foot grips over it.
-            pixel(25.0, 20.0, 8.0, 2.0, HIPPO_OUTLINE);
-            pixel(26.0, 20.0, 7.0, 1.0, steel);
-            pixel(31.0, 17.0, 7.0, 4.0, HIPPO_OUTLINE);
-            pixel(32.0, 18.0, 5.0, 2.0, steel);
-            pixel(33.0, 19.0, 3.0, 1.0, Color32::from_rgb(112, 132, 164));
-            pixel(27.0, 19.0, 2.0, 3.0, HIPPO_BODY);
-            pixel(35.0, 23.0, 3.0, 3.0, Color32::from_rgb(204, 66, 81));
-            pixel(35.0, 22.0, 3.0, 1.0, steel);
-            let flame_top = if beat.is_multiple_of(2) { 20.0 } else { 21.0 };
-            pixel(
-                36.0,
-                flame_top,
-                1.0,
-                22.0 - flame_top,
-                Color32::from_rgb(255, 153, 60),
-            );
+        Antic::Dapper => {
+            // A tiny hat-tip twice during the pose; all parts mirror with the hippo.
+            let tip =
+                if (1.2..1.8).contains(&active.elapsed) || (4.0..4.6).contains(&active.elapsed) {
+                    1.0
+                } else {
+                    0.0
+                };
+            pixel(23.0 + tip, -6.0 - tip, 8.0, 8.0, HAT_OUTLINE);
+            pixel(24.0 + tip, -5.0 - tip, 6.0, 6.0, HAT_CROWN);
+            pixel(24.0 + tip, -5.0 - tip, 1.0, 5.0, HAT_HIGHLIGHT);
+            pixel(24.0 + tip, 0.0 - tip, 6.0, 1.0, HAT_BAND);
+            pixel(21.0 + tip, 2.0 - tip, 12.0, 2.0, HAT_OUTLINE);
+            pixel(22.0 + tip, 2.0 - tip, 10.0, 1.0, HAT_HIGHLIGHT);
+            // A gold ring around the eye, with a short chain to the cheek.
+            pixel(25.0, 5.0, 3.0, 1.0, MONOCLE_GOLD);
+            pixel(24.0, 6.0, 1.0, 4.0, MONOCLE_GOLD);
+            pixel(28.0, 6.0, 1.0, 4.0, MONOCLE_GOLD);
+            pixel(25.0, 10.0, 3.0, 1.0, MONOCLE_GOLD);
+            pixel(24.0, 10.0, 1.0, 1.0, MONOCLE_GOLD);
+            pixel(23.0, 11.0, 1.0, 2.0, MONOCLE_GOLD);
+            pixel(24.0, 13.0, 1.0, 1.0, MONOCLE_GOLD);
         }
-        Antic::Inject => {
-            let steel = Color32::from_rgb(225, 234, 247);
-            let brown = Color32::from_rgb(149, 89, 50);
-            let flick = if active.elapsed < 2.1 { 2.0 } else { 0.0 };
-            pixel(21.0 + flick, 17.0, 5.0, 1.0, Color32::BLACK);
-            pixel(22.0 + flick, 16.0, 3.0, 1.0, steel);
-            pixel(25.0 + flick, 14.0, 8.0, 7.0, Color32::BLACK);
-            pixel(26.0 + flick, 15.0, 6.0, 5.0, brown);
-            pixel(
-                26.0 + flick,
-                15.0,
-                6.0,
-                1.0,
-                Color32::from_rgb(210, 156, 106),
-            );
-            pixel(33.0 + flick, 17.0, 3.0, 1.0, Color32::BLACK);
-            pixel(35.0 + flick, 15.0, 1.0, 5.0, steel);
-        }
-        Antic::Drugged | Antic::Bump => {
+        Antic::Bump => {
             let colours = [
                 palette.warning,
                 palette.accent,
@@ -405,60 +412,36 @@ fn draw_hippo(
     mood: Mood,
     palette: crate::theme::Palette,
 ) {
-    draw_hippo_pose(painter, origin, facing_right, stride, mood, palette, 0);
-}
-
-fn draw_hippo_pose(
-    painter: &egui::Painter,
-    origin: Pos2,
-    facing_right: bool,
-    stride: bool,
-    mood: Mood,
-    palette: crate::theme::Palette,
-    jaw: u8,
-) {
-    draw_hippo_turned(
+    draw_hippo_with_mouth(
         painter,
         origin,
         facing_right,
         stride,
         mood,
         palette,
-        jaw,
-        1.0,
+        Mouth::Closed,
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_hippo_turned(
+fn draw_hippo_with_mouth(
     painter: &egui::Painter,
     origin: Pos2,
     facing_right: bool,
     stride: bool,
     mood: Mood,
     palette: crate::theme::Palette,
-    jaw: u8,
-    roll: f32,
+    mouth: Mouth,
 ) {
     let pixel = |x: f32, y: f32, width: f32, height: f32, colour: Color32| {
-        let upright = roll >= 0.0;
-        let x = if facing_right == upright {
+        let x = if facing_right {
             x
         } else {
             SPRITE_WIDTH - x - width
         };
-        let stretch = roll.abs().max(0.30);
-        let y = if upright {
-            y
-        } else {
-            SPRITE_HEIGHT - y - height
-        };
-        let top = ((SPRITE_HEIGHT + (y - SPRITE_HEIGHT) * stretch) * SCALE).round();
-        let bottom = ((SPRITE_HEIGHT + (y + height - SPRITE_HEIGHT) * stretch) * SCALE).round();
         painter.rect_filled(
             Rect::from_min_size(
-                origin + Vec2::new(x * SCALE, top),
-                Vec2::new(width * SCALE, (bottom - top).max(1.0)),
+                origin + Vec2::new(x * SCALE, y * SCALE),
+                Vec2::new(width * SCALE, height * SCALE),
             ),
             0.0,
             colour,
@@ -468,9 +451,8 @@ fn draw_hippo_turned(
     let highlight = Color32::from_rgb(177, 185, 203);
     let muzzle = Color32::from_rgb(191, 176, 194);
     let pink = Color32::from_rgb(207, 147, 163);
-    let on_back = roll < 0.0;
-    let standing =
-        on_back || jaw > 0 || matches!(mood, Mood::Thinking | Mood::Worried | Mood::Surprised);
+    let standing = matches!(mouth, Mouth::Yawning(_))
+        || matches!(mood, Mood::Thinking | Mood::Worried | Mood::Surprised);
     let swing = if standing {
         0.0
     } else if stride {
@@ -498,9 +480,6 @@ fn draw_hippo_turned(
         (26.0, 3.0, 3.0, 4.0), // rounded ear
         (30.0, 4.0, 2.0, 3.0),
     ] {
-        if on_back && x >= 24.0 {
-            continue;
-        }
         pixel(x, y, w, h, HIPPO_OUTLINE);
     }
     for (x, y, w, h) in [
@@ -513,17 +492,12 @@ fn draw_hippo_turned(
         (25.0, 6.0, 7.0, 9.0),
         (27.0, 4.0, 1.0, 2.0),
     ] {
-        if on_back && x >= 24.0 {
-            continue;
-        }
         pixel(x, y, w, h, HIPPO_BODY);
     }
     pixel(7.0, 18.0, 2.0, 2.0, shade);
     pixel(9.0, 19.0, 14.0, 1.0, shade);
     pixel(11.0, 8.0, 6.0, 1.0, highlight);
-    if !on_back {
-        pixel(27.0, 4.0, 1.0, 1.0, pink);
-    }
+    pixel(27.0, 4.0, 1.0, 1.0, pink);
 
     for (x, joint, sides) in [(9.0 + swing, 18.0, 21.0), (26.0 - swing, 17.0, 20.0)] {
         // Start the outline below the joint. Extend the uninterrupted fill
@@ -532,39 +506,21 @@ fn draw_hippo_turned(
         pixel(x + 1.0, joint, 2.0, 24.0 - joint, HIPPO_BODY);
     }
 
-    if on_back {
-        // Bent neck: end at the front feet's level, not dangling beside the belly.
-        pixel(24.0, 12.0, 8.0, 9.0, HIPPO_OUTLINE);
-        pixel(26.0, 13.0, 6.0, 7.0, HIPPO_BODY);
-        pixel(29.0, 13.0, 8.0, 12.0, HIPPO_OUTLINE);
-        pixel(30.0, 14.0, 6.0, 10.0, muzzle);
-        pixel(31.0, 21.0, 4.0, 1.0, HIPPO_OUTLINE);
-        pixel(31.0, 20.0, 1.0, 1.0, HIPPO_OUTLINE);
-        pixel(34.0, 20.0, 1.0, 1.0, HIPPO_OUTLINE);
-        pixel(30.0, 18.0, 2.0, 1.0, pink);
-        pixel(34.0, 18.0, 2.0, 1.0, pink);
-        pixel(31.0, 15.0, 5.0, 3.0, HIPPO_OUTLINE);
-        pixel(32.0, 17.0, 3.0, 1.0, highlight);
-        return;
-    }
-
-    if jaw > 0 {
+    if let Mouth::Yawning(jaw) = mouth {
         let top = 13.0 - f32::from(jaw);
-        let mouth = Color32::from_rgb(93, 44, 61);
         let tongue = Color32::from_rgb(193, 102, 125);
-        let ivory = Color32::from_rgb(255, 237, 182);
         pixel(27.0, top + 3.0, 10.0, 17.0 - top, HIPPO_OUTLINE);
-        pixel(28.0, top + 4.0, 8.0, 15.0 - top, mouth);
+        pixel(28.0, top + 4.0, 8.0, 15.0 - top, MOUTH_INTERIOR);
         pixel(30.0, 16.0, 5.0, 2.0, tongue);
         pixel(29.0, 18.0, 8.0, 3.0, HIPPO_OUTLINE);
         pixel(30.0, 19.0, 6.0, 1.0, muzzle);
         pixel(28.0, top, 8.0, 5.0, HIPPO_OUTLINE);
         pixel(29.0, top + 1.0, 6.0, 3.0, muzzle);
         pixel(33.0, top + 2.0, 1.0, 1.0, HIPPO_OUTLINE);
-        pixel(29.0, top + 4.0, 2.0, 2.0, ivory);
-        pixel(33.0, top + 4.0, 2.0, 2.0, ivory);
-        pixel(30.0, 15.0, 2.0, 3.0, ivory);
-        pixel(34.0, 14.0, 2.0, 4.0, ivory);
+        pixel(29.0, top + 4.0, 2.0, 2.0, IVORY);
+        pixel(33.0, top + 4.0, 2.0, 2.0, IVORY);
+        pixel(30.0, 15.0, 2.0, 3.0, IVORY);
+        pixel(34.0, 14.0, 2.0, 4.0, IVORY);
         pixel(25.0, 8.0, 2.0, 1.0, HIPPO_OUTLINE);
         return;
     }
@@ -608,12 +564,6 @@ fn draw_hippo_turned(
                 pixel(x, y, 1.0, 1.0, palette.accent);
             }
         }
-        Mood::Dazed => {
-            pixel(26.0, 7.0, 3.0, 1.0, HIPPO_OUTLINE);
-            pixel(27.0, 9.0, 1.0, 1.0, HIPPO_OUTLINE);
-            pixel(31.0, 14.0, 2.0, 1.0, HIPPO_OUTLINE);
-            pixel(33.0, 15.0, 2.0, 1.0, HIPPO_OUTLINE);
-        }
         Mood::Content | Mood::Curious => {
             pixel(27.0, 7.0, 1.0, 2.0, HIPPO_OUTLINE);
             if mood == Mood::Curious {
@@ -623,6 +573,14 @@ fn draw_hippo_turned(
             }
             pixel(30.0, 15.0, 6.0, 1.0, HIPPO_OUTLINE);
         }
+    }
+    if let Mouth::Chewing(opening) = mouth {
+        let gap = f32::from(opening);
+        pixel(29.0, 14.0, 9.0, gap + 3.0, HIPPO_OUTLINE);
+        pixel(30.0, 15.0, 7.0, gap, MOUTH_INTERIOR);
+        pixel(31.0, 15.0, 2.0, 1.0, IVORY);
+        pixel(34.0, 15.0, 2.0, 1.0, IVORY);
+        pixel(31.0, 15.0 + gap, 6.0, 1.0, muzzle);
     }
 }
 
@@ -651,6 +609,7 @@ mod tests {
                     } else {
                         Mood::Content
                     },
+                    Default::default(),
                 );
             });
         })
@@ -704,6 +663,7 @@ mod tests {
                         } else {
                             Mood::Content
                         },
+                        Default::default(),
                     );
                 });
             });
@@ -761,6 +721,55 @@ mod tests {
     }
 
     #[test]
+    fn grazing_repeats_a_toothy_open_and_closed_bite_in_both_directions() {
+        assert_eq!(
+            [0.05, 0.15, 0.25, 0.35, 0.45, 0.55, 0.65, 0.75].map(grazing_opening),
+            [None, Some(2), Some(3), Some(2), None, None, None, Some(2)]
+        );
+        for facing_right in [false, true] {
+            for (elapsed, opening) in [(0.05, 0.0), (0.25, 3.0), (0.45, 0.0), (0.75, 2.0)] {
+                let ctx = egui::Context::default();
+                let output = ctx.run_ui(Default::default(), |ui| {
+                    draw_scene(
+                        ui.painter(),
+                        Pos2::ZERO,
+                        facing_right,
+                        true,
+                        Mood::Content,
+                        Some(Playing {
+                            kind: Antic::Graze,
+                            elapsed,
+                        }),
+                        crate::theme::Palette::new(true),
+                    );
+                });
+                let rects = |colour| {
+                    output
+                        .shapes
+                        .iter()
+                        .filter_map(move |shape| match &shape.shape {
+                            egui::epaint::Shape::Rect(rect) if rect.fill == colour => {
+                                Some(rect.rect)
+                            }
+                            _ => None,
+                        })
+                };
+                assert_eq!(rects(IVORY).count(), if opening == 0.0 { 0 } else { 2 });
+                let mouth = rects(MOUTH_INTERIOR).next();
+                if opening == 0.0 {
+                    assert!(mouth.is_none());
+                } else {
+                    let mouth = mouth.unwrap();
+                    assert_eq!(mouth.height(), opening * SCALE);
+                    assert!(rects(IVORY).all(|tooth| mouth.contains_rect(tooth)));
+                }
+                assert!(rects(GRASS).any(|grass| grass.top() == 21.0 * SCALE));
+                output.drop_without_applying_deltas();
+            }
+        }
+    }
+
+    #[test]
     fn yawn_opens_holds_and_closes_a_toothy_mouth_in_both_directions() {
         assert_eq!(
             [0.0, 0.16, 0.40, 0.60, 0.85, 1.0].map(yawn_opening),
@@ -810,66 +819,73 @@ mod tests {
     }
 
     #[test]
-    fn cartoon_sequence_shows_distinct_props_then_rolls_onto_the_back() {
-        let frames = [
-            (Antic::Inject, 0.5),
-            (Antic::Inject, 2.8),
-            (Antic::Drugged, 2.0),
-        ];
-        for facing_right in [false, true] {
-            for (index, (kind, elapsed)) in frames.into_iter().enumerate() {
-                let ctx = egui::Context::default();
-                let origin = Pos2::new(40.0, 30.0);
-                let output = ctx.run_ui(Default::default(), |ui| {
-                    draw_scene(
-                        ui.painter(),
-                        origin,
-                        facing_right,
-                        true,
-                        Mood::Content,
-                        Some(Playing { kind, elapsed }),
-                        crate::theme::Palette::new(true),
-                    );
-                });
-                let pixels: Vec<_> = output
-                    .shapes
-                    .iter()
-                    .filter_map(|shape| match &shape.shape {
-                        egui::epaint::Shape::Rect(pixel) => Some(pixel),
-                        _ => None,
-                    })
-                    .collect();
-                let has = |colour| pixels.iter().any(|pixel| pixel.fill == colour);
-                assert_eq!(has(Color32::from_rgb(204, 66, 81)), index == 0);
-                assert_eq!(has(Color32::from_rgb(112, 132, 164)), index == 0);
-                assert_eq!(has(Color32::from_rgb(149, 89, 50)), index == 1);
-                assert_eq!(has(Color32::BLACK), index == 1);
-                if index == 2 {
-                    let muzzle = pixels
+    fn top_hat_and_monocle_tip_and_mirror_without_leaving_the_lane() {
+        for dark in [false, true] {
+            let mut faces = Vec::new();
+            for facing_right in [true, false] {
+                let mut poses = Vec::new();
+                for elapsed in [0.5, 1.5, 2.5, 4.3, 5.5] {
+                    let ctx = egui::Context::default();
+                    let origin = Pos2::new(40.0, 20.0);
+                    let output = ctx.run_ui(Default::default(), |ui| {
+                        draw_props(
+                            ui.painter(),
+                            origin,
+                            facing_right,
+                            Playing {
+                                kind: Antic::Dapper,
+                                elapsed,
+                            },
+                            crate::theme::Palette::new(dark),
+                        );
+                    });
+                    let props: Vec<_> = output
+                        .shapes
                         .iter()
-                        .find(|pixel| pixel.fill == Color32::from_rgb(191, 176, 194))
-                        .unwrap();
-                    assert!((muzzle.rect.top() - (origin.y + SCALE)).abs() <= SCALE);
-                    assert!(has(Color32::from_rgb(207, 147, 163)));
-                    assert_eq!(
-                        pixels
-                            .iter()
-                            .filter(|pixel| {
-                                pixel.fill == HIPPO_OUTLINE
-                                    && pixel.rect.top() < origin.y + 5.0
-                                    && pixel.rect.width() == 4.0 * SCALE
-                            })
-                            .count(),
-                        4
-                    );
+                        .filter_map(|shape| {
+                            if let egui::epaint::Shape::Rect(rect) = &shape.shape {
+                                Some((rect.rect, rect.fill))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    assert_eq!(props.len(), 13);
+                    for (rect, _) in &props {
+                        assert!(rect.top() >= 0.0 && rect.bottom() <= FOOTER_LANE_HEIGHT as f32);
+                        assert!(
+                            rect.left() >= origin.x && rect.right() <= origin.x + SPRITE_SIZE.x
+                        );
+                    }
+                    let hat = props
+                        .iter()
+                        .find(|(_, colour)| *colour == HAT_OUTLINE)
+                        .unwrap()
+                        .0;
+                    let ring = props
+                        .iter()
+                        .find(|(_, colour)| *colour == MONOCLE_GOLD)
+                        .unwrap()
+                        .0;
+                    assert!(hat.top() < origin.y);
+                    assert!(ring.top() >= origin.y && ring.bottom() < origin.y + SPRITE_SIZE.y);
+                    poses.push((hat, ring));
+                    output.drop_without_applying_deltas();
                 }
-                output.drop_without_applying_deltas();
+                assert_eq!(poses[0], poses[2]);
+                assert_eq!(poses[0], poses[4]);
+                assert_eq!(poses[1], poses[3]);
+                assert_eq!(poses[1].0.top(), poses[0].0.top() - SCALE);
+                assert_eq!(poses[1].1, poses[0].1);
+                faces.push(poses);
+            }
+            for (right, left) in faces[0].iter().zip(&faces[1]) {
+                for (a, b) in [(right.0, left.0), (right.1, left.1)] {
+                    assert_eq!(a.left() + b.right(), 80.0 + SPRITE_SIZE.x);
+                    assert_eq!(a.top(), b.top());
+                }
             }
         }
-        assert_eq!(tumble_roll(0.0), 1.0);
-        assert_eq!(tumble_roll(1.0), -1.0);
-        assert_eq!(tumble_roll(4.0), -1.0);
-        assert_eq!(tumble_roll(5.0), 1.0);
     }
 
     #[test]
@@ -877,7 +893,7 @@ mod tests {
     fn render_hippo_preview() {
         let palette = crate::theme::Palette::new(true);
         let mut preview =
-            image::RgbaImage::from_pixel(480, 64, image::Rgba(palette.background.to_array()));
+            image::RgbaImage::from_pixel(480, 72, image::Rgba(palette.background.to_array()));
         let ctx = egui::Context::default();
         let output = ctx.run_ui(Default::default(), |ui| {
             for (index, playing) in [
@@ -887,15 +903,15 @@ mod tests {
                     elapsed: 1.3,
                 }),
                 Some(Playing {
-                    kind: Antic::Inject,
+                    kind: Antic::Dapper,
                     elapsed: 0.6,
                 }),
                 Some(Playing {
-                    kind: Antic::Inject,
-                    elapsed: 2.8,
+                    kind: Antic::Dapper,
+                    elapsed: 1.5,
                 }),
                 Some(Playing {
-                    kind: Antic::Drugged,
+                    kind: Antic::Dapper,
                     elapsed: 2.0,
                 }),
             ]
@@ -904,8 +920,8 @@ mod tests {
             {
                 draw_scene(
                     ui.painter(),
-                    Pos2::new(9.0 + 94.0 * index as f32, 5.0),
-                    true,
+                    Pos2::new(9.0 + 94.0 * index as f32, 14.0),
+                    index != 4,
                     true,
                     Mood::Content,
                     playing,
@@ -923,9 +939,9 @@ mod tests {
             }
         }
         output.drop_without_applying_deltas();
-        preview.save(".build/hippo-footer-preview.png").unwrap();
-        image::imageops::resize(&preview, 1920, 256, image::imageops::FilterType::Nearest)
-            .save(".build/hippo-footer-preview-4x.png")
+        preview.save(".build/dapper-hippo-preview.png").unwrap();
+        image::imageops::resize(&preview, 1920, 288, image::imageops::FilterType::Nearest)
+            .save(".build/dapper-hippo-preview-4x.png")
             .unwrap();
     }
 
@@ -1012,7 +1028,6 @@ mod tests {
                 Mood::Happy,
                 Mood::Worried,
                 Mood::Surprised,
-                Mood::Dazed,
             ] {
                 for facing_right in [true, false] {
                     for stride in [true, false] {
@@ -1071,8 +1086,7 @@ mod tests {
                     Antic::Yawn,
                     Antic::Bump,
                     Antic::Smoke,
-                    Antic::Inject,
-                    Antic::Drugged,
+                    Antic::Dapper,
                     Antic::Fire,
                     Antic::SmokeFire,
                     Antic::Poop,
@@ -1152,7 +1166,6 @@ mod tests {
             Mood::Happy,
             Mood::Worried,
             Mood::Surprised,
-            Mood::Dazed,
         ] {
             let ctx = egui::Context::default();
             let output = ctx.run_ui(Default::default(), |ui| {

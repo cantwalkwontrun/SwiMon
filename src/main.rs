@@ -55,50 +55,71 @@ fn primary_button(ui: &egui::Ui, label: &str) -> egui::Button<'static> {
         .fill(ui.visuals().selection.bg_fill)
 }
 
-fn navigation_tabs(ui: &mut egui::Ui, selected: &mut usize) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tab {
+    Monitors,
+    Profiles,
+    Settings,
+    Diagnostics,
+}
+
+impl Tab {
+    const ALL: [Self; 4] = [
+        Self::Monitors,
+        Self::Profiles,
+        Self::Settings,
+        Self::Diagnostics,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Monitors => "Monitors",
+            Self::Profiles => "Profiles",
+            Self::Settings => "Settings",
+            Self::Diagnostics => "Diagnostics",
+        }
+    }
+}
+
+fn navigation_tabs(ui: &mut egui::Ui, selected: Tab) -> Option<Tab> {
+    const TAB_SIZE: Vec2 = Vec2::new(84.0, 26.0);
     let palette = theme::Palette::new(ui.visuals().dark_mode);
-    let mut changed = false;
-    egui::Frame::new()
-        .fill(palette.surface)
-        .stroke(egui::Stroke::new(1.0, palette.border))
-        .corner_radius(13.0)
-        .inner_margin(4.0)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
-                ui.spacing_mut().button_padding = Vec2::new(9.0, 4.0);
-                for (index, label) in ["Monitors", "Profiles", "Settings", "Diagnostics"]
-                    .into_iter()
-                    .enumerate()
-                {
-                    let current = index == *selected;
-                    let text = RichText::new(label).size(13.0);
-                    let button = egui::Button::selectable(
-                        current,
-                        if current {
-                            text.strong().color(palette.text)
-                        } else {
-                            text
-                        },
-                    )
-                    .frame_when_inactive(current)
-                    .corner_radius(9.0)
-                    .min_size(Vec2::new(79.0, 26.0));
-                    let button = if current {
-                        button
-                            .fill(palette.selected_card)
-                            .stroke(egui::Stroke::new(1.0, palette.accent))
-                    } else {
-                        button
-                    };
-                    if ui.add(button).clicked() && !current {
-                        *selected = index;
-                        changed = true;
-                    }
-                }
-            });
-        });
-    changed
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        let mut selection = None;
+        for tab in Tab::ALL {
+            let current = tab == selected;
+            let text = RichText::new(tab.label()).size(13.0).color(palette.text);
+            let response = ui.add(
+                egui::Button::selectable(current, if current { text.strong() } else { text })
+                    .frame(false)
+                    .min_size(TAB_SIZE),
+            );
+            let underline = if current {
+                Some(egui::Stroke::new(2.0, palette.accent))
+            } else if response.hovered() || response.has_focus() {
+                Some(egui::Stroke::new(1.0, palette.muted))
+            } else {
+                None
+            };
+            if let Some(stroke) = underline {
+                let rect = response.rect;
+                let y = rect.bottom() - 1.0;
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(rect.left() + 9.0, y),
+                        egui::pos2(rect.right() - 9.0, y),
+                    ],
+                    stroke,
+                );
+            }
+            if response.clicked() && !current {
+                selection = Some(tab);
+            }
+        }
+        selection
+    })
+    .inner
 }
 
 fn current_primary(monitors: &[Monitor]) -> Option<String> {
@@ -136,16 +157,6 @@ fn save_primary_label(primary: Option<&str>, settings: &Settings, monitors: &[Mo
             .map(|m| settings.title(m))
             .unwrap_or_else(|| "Unavailable display — choose again".into()),
     }
-}
-
-fn preflight_allowed(
-    busy: bool,
-    reliable: bool,
-    storage_ok: bool,
-    quarantined: bool,
-    applies: bool,
-) -> bool {
-    !busy && reliable && storage_ok && !(quarantined && applies)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -403,7 +414,8 @@ struct Application {
     status: String,
     error: bool,
     status_expires: Option<Instant>,
-    tab: usize,
+    tab: Tab,
+    diagnostics: Option<AppResult<String>>,
     last_scan: Instant,
     save_dialog: bool,
     save_name: String,
@@ -476,7 +488,8 @@ impl Application {
             status_expires: Some(
                 Instant::now() + Duration::from_secs(if storage_ok { 5 } else { 15 }),
             ),
-            tab: 0,
+            tab: Tab::Monitors,
+            diagnostics: None,
             last_scan: Instant::now(),
             save_dialog: false,
             save_name: String::new(),
@@ -573,7 +586,7 @@ impl Application {
         ctx.request_repaint();
     }
     fn sync_live_preferences(&mut self, ctx: &egui::Context) {
-        let preferences = if self.tab == 2 {
+        let preferences = if self.tab == Tab::Settings {
             &self.settings_draft.preferences
         } else {
             &self.settings.preferences
@@ -705,7 +718,7 @@ impl Application {
         self.publish_tray_state();
         self.schedule_background_wake(ctx);
     }
-    fn report(&mut self, message: impl Into<String>, error: bool) {
+    fn set_status(&mut self, message: impl Into<String>, error: bool) {
         self.status = message.into();
         self.error = error;
         if error {
@@ -713,7 +726,90 @@ impl Application {
         }
         self.status_expires = (!self.status.is_empty())
             .then(|| Instant::now() + Duration::from_secs(if error { 15 } else { 5 }));
+    }
+    fn report(&mut self, message: impl Into<String>, error: bool) {
+        self.set_status(message, error);
         store::log(&self.dir, &self.status);
+        self.diagnostics = None;
+    }
+    fn load_diagnostics_if_needed(&mut self) {
+        self.diagnostics
+            .get_or_insert_with(|| store::read_diagnostics(&self.dir));
+    }
+
+    fn diagnostics_ui(&mut self, ui: &mut egui::Ui) {
+        self.load_diagnostics_if_needed();
+        let palette = theme::Palette::new(ui.visuals().dark_mode);
+        ui.heading("Diagnostics");
+        ui.label(
+            RichText::new("Stored on this PC. Review the log before sharing it.")
+                .color(palette.muted),
+        );
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Refresh").clicked() {
+                self.diagnostics = Some(store::read_diagnostics(&self.dir));
+            }
+            let log = self
+                .diagnostics
+                .as_ref()
+                .and_then(|result| result.as_ref().ok());
+            let has_log = log.is_some_and(|log| !log.trim().is_empty());
+            if ui
+                .add_enabled(has_log, primary_button(ui, "Copy log"))
+                .clicked()
+                && let Some(log) = log
+            {
+                ui.ctx().copy_text(log.clone());
+            }
+            let can_clear = self
+                .diagnostics
+                .as_ref()
+                .is_some_and(|result| result.as_ref().is_err() || has_log);
+            if ui
+                .add_enabled(can_clear, egui::Button::new("Clear log"))
+                .clicked()
+            {
+                match std::fs::remove_file(self.dir.join("diagnostics.log")) {
+                    Ok(()) => {
+                        self.diagnostics = Some(Ok(String::new()));
+                        self.set_status("Diagnostics cleared.", false);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        self.diagnostics = Some(Ok(String::new()));
+                    }
+                    Err(error) => self.set_status(error.to_string(), true),
+                }
+            }
+        });
+        ui.add_space(12.0);
+        egui::Frame::new()
+            .fill(palette.surface)
+            .stroke(egui::Stroke::new(1.0, palette.border))
+            .corner_radius(6.0)
+            .inner_margin(12.0)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    RichText::new("ACTIVITY LOG")
+                        .monospace()
+                        .strong()
+                        .color(palette.text),
+                );
+                ui.separator();
+                match self.diagnostics.as_ref() {
+                    Some(Ok(log)) if !log.trim().is_empty() => {
+                        ui.add(egui::Label::new(RichText::new(log).monospace()).selectable(true));
+                    }
+                    Some(Err(error)) => {
+                        ui.colored_label(palette.error, "Log unavailable");
+                        ui.label(error);
+                    }
+                    _ => {
+                        ui.label(RichText::new("No activity recorded yet.").color(palette.muted));
+                    }
+                }
+            });
     }
     fn save_settings(&mut self, next: Settings) -> bool {
         if self.shutting_down() || !self.storage_ok {
@@ -754,7 +850,13 @@ impl Application {
         if self.startup_choice_dirty {
             next.preferences.start_with_windows = self.startup_choice;
         }
-        next.aliases = self.settings_draft.aliases.clone();
+        next.aliases = self
+            .settings_draft
+            .aliases
+            .iter()
+            .filter(|(_, alias)| !alias.trim().is_empty())
+            .map(|(path, alias)| (path.clone(), alias.clone()))
+            .collect();
         next.fallback = self.settings_draft.fallback.clone();
         let saved = if self.startup_choice_dirty {
             self.save_preferences(next)
@@ -828,16 +930,15 @@ impl Application {
             ctx.request_repaint();
         });
     }
+    fn preflight_allowed(&self, action: &PreflightAction) -> bool {
+        !self.shutting_down()
+            && !self.busy
+            && self.reliable
+            && self.storage_ok
+            && !(self.quarantined && matches!(action, PreflightAction::Apply { .. }))
+    }
     fn preflight(&mut self, action: PreflightAction, ctx: &egui::Context) {
-        if self.shutting_down()
-            || !preflight_allowed(
-                self.busy,
-                self.reliable,
-                self.storage_ok,
-                self.quarantined,
-                matches!(&action, PreflightAction::Apply { .. }),
-            )
-        {
+        if !self.preflight_allowed(&action) {
             return;
         }
         self.busy = true;
@@ -1317,8 +1418,8 @@ impl Application {
             }
             tray::TrayEvent::Refresh => self.scan(ctx),
             tray::TrayEvent::TurnOffDisplays => self.turn_off_displays(ctx),
-            tray::TrayEvent::Settings => self.tab = 2,
-            tray::TrayEvent::Diagnostics => self.tab = 3,
+            tray::TrayEvent::Settings => self.tab = Tab::Settings,
+            tray::TrayEvent::Diagnostics => self.tab = Tab::Diagnostics,
             tray::TrayEvent::Toggle(preference) => {
                 // Preferences do not mutate the display transaction. Do not
                 // drop a menu command when a background scan starts.
@@ -1424,9 +1525,7 @@ impl Application {
             return None;
         }
         let geometries: Vec<_> = active.iter().map(|(_, geometry)| *geometry).collect();
-        let Some((height, rectangles)) = diagram_layout(&geometries, ui.available_width()) else {
-            return None;
-        };
+        let (height, rectangles) = diagram_layout(&geometries, ui.available_width())?;
         let (rect, _) = ui.allocate_exact_size(
             Vec2::new(ui.available_width(), height),
             egui::Sense::hover(),
@@ -1783,7 +1882,7 @@ impl Application {
         }
         let screen = viewport.monitor_size.unwrap_or(Vec2::new(1920.0, 1080.0));
         let width = monitor_window_width(
-            if self.tab == 0 {
+            if self.tab == Tab::Monitors {
                 self.monitors.len()
             } else {
                 0
@@ -1816,18 +1915,18 @@ impl Application {
 
     fn monitors(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let palette = theme::Palette::new(ui.visuals().dark_mode);
-        if let Some(path) = self.topology(ui) {
-            if self.can_toggle_monitor(&path) {
-                let title = self
-                    .monitors
-                    .iter()
-                    .find(|m| m.path == path)
-                    .map(|m| self.settings.title(m))
-                    .unwrap_or_else(|| "Display".into());
-                match desired_for_toggle(&self.monitors, &path) {
-                    Ok(targets) => self.request(targets, format!("Monitor '{title}'"), None, ctx),
-                    Err(error) => self.report(error, true),
-                }
+        if let Some(path) = self.topology(ui)
+            && self.can_toggle_monitor(&path)
+        {
+            let title = self
+                .monitors
+                .iter()
+                .find(|m| m.path == path)
+                .map(|m| self.settings.title(m))
+                .unwrap_or_else(|| "Display".into());
+            match desired_for_toggle(&self.monitors, &path) {
+                Ok(targets) => self.request(targets, format!("Monitor '{title}'"), None, ctx),
+                Err(error) => self.report(error, true),
             }
         }
         ui.add_space(6.0);
@@ -1845,20 +1944,20 @@ impl Application {
                 for (index, monitor) in self.monitors.clone().into_iter().enumerate() {
                     let (response, height) = self.monitor_card(ui, ctx, &monitor, width);
                     natural_height = natural_height.max(height);
-                    if let Some(payload) = response.dnd_hover_payload::<String>() {
-                        if *payload != monitor.path {
-                            ui.painter().rect_stroke(
-                                response.rect,
-                                10.0,
-                                egui::Stroke::new(2.0, palette.accent),
-                                egui::StrokeKind::Inside,
-                            );
-                        }
+                    if let Some(payload) = response.dnd_hover_payload::<String>()
+                        && *payload != monitor.path
+                    {
+                        ui.painter().rect_stroke(
+                            response.rect,
+                            10.0,
+                            egui::Stroke::new(2.0, palette.accent),
+                            egui::StrokeKind::Inside,
+                        );
                     }
-                    if let Some(payload) = response.dnd_release_payload::<String>() {
-                        if *payload != monitor.path {
-                            moved = Some((payload.as_ref().clone(), monitor.path));
-                        }
+                    if let Some(payload) = response.dnd_release_payload::<String>()
+                        && *payload != monitor.path
+                    {
+                        moved = Some((payload.as_ref().clone(), monitor.path));
                     }
                     if (index + 1) % columns == 0 {
                         ui.end_row();
@@ -2131,6 +2230,33 @@ impl Application {
             Self::set_theme(ctx, self.settings_draft.preferences.dark);
         }
         ui.separator();
+        ui.collapsing("Riverbank sunrise and sunset", |ui| {
+            let city = self.footer_runner.reference_city();
+            let custom = &mut self.settings_draft.preferences.river_location;
+            let mut auto = custom.is_none();
+            if ui.checkbox(&mut auto, "Follow Windows time zone").changed() {
+                *custom = (!auto).then(|| city.map(|(_, place)| place)
+                    .unwrap_or(RiverLocation { latitude: 0., longitude: 0. }));
+            }
+            if let Some(location) = custom {
+                ui.horizontal_wrapped(|ui| {
+                ui.label("Latitude");
+                ui.add(egui::DragValue::new(&mut location.latitude)
+                    .range(-90.0..=90.0).speed(0.1).fixed_decimals(1).suffix("°"));
+                ui.label("Longitude");
+                ui.add(egui::DragValue::new(&mut location.longitude)
+                    .range(-180.0..=180.0).speed(0.1).fixed_decimals(1).suffix("°"));
+                });
+                ui.small("Use a nearby town. South and west are negative. Save settings to apply.");
+            } else if let Some((name, _)) = city {
+                ui.small(format!("Estimated for {name} using your time zone. Turn off automatic mode to use a nearby town."));
+            } else {
+                ui.small("No reference city. Daylight runs from 06:00 to 18:00 local time.");
+            }
+            if ui.button("Preview day / night").clicked() {
+                self.footer_runner.preview_cycle();
+            }
+        });
         ui.heading("Monitor names");
         let font = egui::TextStyle::Body.resolve(ui.style());
         let label_width = self
@@ -2151,15 +2277,14 @@ impl Application {
             .show(ui, |ui| {
                 for m in &self.monitors {
                     ui.add_sized([label_width, 26.0], egui::Label::new(&m.name).truncate());
-                    monitor_alias_editor(
-                        ui,
-                        &m.path,
-                        self.settings_draft
-                            .aliases
-                            .entry(m.path.clone())
-                            .or_default(),
-                        field_width,
-                    );
+                    if let Some(alias) = self.settings_draft.aliases.get_mut(&m.path) {
+                        monitor_alias_editor(ui, &m.path, alias, field_width);
+                    } else {
+                        let mut alias = String::new();
+                        if monitor_alias_editor(ui, &m.path, &mut alias, field_width).changed() {
+                            self.settings_draft.aliases.insert(m.path.clone(), alias);
+                        }
+                    }
                     ui.end_row();
                 }
             });
@@ -2188,7 +2313,7 @@ impl Application {
         ui.separator();
         ui.label(
             RichText::new(concat!(
-                "Monitor Switcher ",
+                "SwiMon ",
                 env!("CARGO_PKG_VERSION"),
                 " · Windows x64"
             ))
@@ -2200,7 +2325,7 @@ impl Application {
             "https://github.com/cantwalkwontrun/monitor-switcher-rust",
         );
         ui.collapsing("Open-source licences", |ui| {
-            ui.label("GPL-3.0-only · Copyright © 2026 Monitor Switcher contributors");
+            ui.label("GPL-3.0-only · Copyright © 2026 SwiMon contributors");
             ui.label(
                 "The GPL and complete dependency licence bundle are embedded in this executable.",
             );
@@ -2230,8 +2355,12 @@ impl Application {
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         let fill = ui.visuals().panel_fill;
         egui::Panel::bottom("status")
-            .frame(egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(16, 5)))
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(16, 0)))
             .show(ui, |ui| {
+                if self.busy || self.display_off_due.is_some() || !self.status.is_empty() || self.quarantined {
+                    ui.add_space(5.0);
+                }
                 if self.busy { ui.horizontal(|ui| { ui.spinner(); ui.label("Working…"); }); }
                 if let Some(deadline) = self.display_off_due {
                     let seconds = if deadline.saturating_duration_since(Instant::now()) > Duration::from_secs(1) { 2 } else { 1 };
@@ -2246,7 +2375,7 @@ impl Application {
                     ui.label(RichText::new("Display changes locked · Check Windows Display Settings before restarting.").color(ui.visuals().warn_fg_color));
                 }
                 let mood = self.footer_mood();
-                self.footer_runner.show(ui, mood);
+                self.footer_runner.show(ui, mood, self.settings.preferences.river_location);
             });
     }
     fn dialogs(&mut self, ctx: &egui::Context) {
@@ -2341,11 +2470,10 @@ impl Application {
                             egui::Button::new("Delete profile"),
                         )
                         .clicked()
+                        && self.delete_saved_profile(&name)
                     {
-                        if self.delete_saved_profile(&name) {
-                            self.delete_profile = None;
-                            self.report("Profile deleted.", false);
-                        }
+                        self.delete_profile = None;
+                        self.report("Profile deleted.", false);
                     }
                     if ui.button("Cancel").clicked() {
                         self.delete_profile = None;
@@ -2396,7 +2524,8 @@ impl eframe::App for Application {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if navigation_tabs(ui, &mut self.tab) {
+                    if let Some(tab) = navigation_tabs(ui, self.tab) {
+                        self.tab = tab;
                         self.footer_runner.react(pixel_runner::Mood::Curious);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2413,15 +2542,15 @@ impl eframe::App for Application {
                 });
             });
         self.sync_live_preferences(&ctx);
+        if self.tab != Tab::Diagnostics {
+            self.diagnostics = None;
+        }
         self.status_bar(ui);
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(ctx.global_style().visuals.panel_fill)
-                    .inner_margin(16.0),
-            )
+            .frame(egui::Frame::new().inner_margin(16.0))
             .show(ui, |ui| {
-                if self.tab <= 1 {
+                theme::paint_workspace_background(ui);
+                if matches!(self.tab, Tab::Monitors | Tab::Profiles) {
                     self.profile_strip(ui, &ctx);
                     ui.separator();
                     ui.horizontal(|ui| {
@@ -2442,7 +2571,7 @@ impl eframe::App for Application {
                             self.save_primary = current_primary(&self.monitors);
                             self.save_dialog = true;
                         }
-                        if self.tab == 1
+                        if self.tab == Tab::Profiles
                             && ui
                                 .add_enabled(
                                     !self.busy
@@ -2454,7 +2583,7 @@ impl eframe::App for Application {
                         {
                             self.delete_profile = Some(self.settings.selected.clone());
                         }
-                        if self.tab == 0
+                        if self.tab == Tab::Monitors
                             && ui
                                 .add_enabled(
                                     self.can_turn_off_displays(),
@@ -2467,7 +2596,7 @@ impl eframe::App for Application {
                         {
                             self.turn_off_displays(&ctx);
                         }
-                        if self.tab == 0 {
+                        if self.tab == Tab::Monitors {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -2481,35 +2610,10 @@ impl eframe::App for Application {
                 let scroll = egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.tab {
-                        0 => self.monitors(ui, &ctx),
-                        1 => self.profiles_ui(ui),
-                        2 => self.settings_ui(ui, &ctx),
-                        _ => {
-                            ui.heading("Diagnostics");
-                            ui.horizontal(|ui| {
-                                if ui.button("Copy diagnostics").clicked() {
-                                    ctx.copy_text(
-                                        std::fs::read_to_string(self.dir.join("diagnostics.log"))
-                                            .unwrap_or_default(),
-                                    );
-                                }
-                                if ui.button("Clear diagnostics").clicked() {
-                                    match std::fs::remove_file(self.dir.join("diagnostics.log")) {
-                                        Ok(()) => self.report("Diagnostics cleared.", false),
-                                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                                        Err(e) => self.report(e.to_string(), true),
-                                    }
-                                }
-                            });
-                            let mut log = std::fs::read_to_string(self.dir.join("diagnostics.log"))
-                                .unwrap_or_default();
-                            ui.add(
-                                egui::TextEdit::multiline(&mut log)
-                                    .code_editor()
-                                    .desired_width(f32::INFINITY)
-                                    .interactive(false),
-                            );
-                        }
+                        Tab::Monitors => self.monitors(ui, &ctx),
+                        Tab::Profiles => self.profiles_ui(ui),
+                        Tab::Settings => self.settings_ui(ui, &ctx),
+                        Tab::Diagnostics => self.diagnostics_ui(ui),
                     });
                 self.fit_monitor_window(&ctx, &scroll);
             });
@@ -2571,7 +2675,7 @@ fn main() {
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Monitor Switcher")
+            .with_title("SwiMon")
             .with_inner_size([640.0, 760.0])
             .with_resizable(false)
             .with_maximize_button(false)
@@ -2580,7 +2684,7 @@ fn main() {
         ..Default::default()
     };
     if let Err(e) = eframe::run_native(
-        "Monitor Switcher",
+        "SwiMon",
         options,
         Box::new(|cc| Ok(Box::new(Application::new(cc)))),
     ) {
@@ -2594,7 +2698,7 @@ fn show_error(message: &str) {
         windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
             std::ptr::null_mut(),
             text.as_ptr(),
-            windows_sys::core::w!("Monitor Switcher"),
+            windows_sys::core::w!("SwiMon"),
             windows_sys::Win32::UI::WindowsAndMessaging::MB_OK
                 | windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONWARNING,
         );
@@ -2697,12 +2801,12 @@ mod tests {
     }
 
     #[test]
-    fn rounded_navigation_fits_the_compact_window_and_switches_tabs() {
+    fn flat_navigation_fits_the_compact_window_and_switches_tabs() {
         let ctx = egui::Context::default();
         Application::configure_egui(&ctx);
-        let mut selected = 0;
+        let mut selected = Tab::Monitors;
         let mut draw = |events| {
-            let mut changed = false;
+            let mut change = None;
             let output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -2715,31 +2819,60 @@ mod tests {
                 |ui| {
                     egui::CentralPanel::default().show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            changed = navigation_tabs(ui, &mut selected);
+                            change = navigation_tabs(ui, selected);
                             ui.label(concat!("v", env!("CARGO_PKG_VERSION")));
                         });
                     });
                 },
             );
-            let diagnostics = output
+            let palette = theme::Palette::new(true);
+            let active = output
                 .shapes
                 .iter()
                 .find_map(|shape| match &shape.shape {
-                    egui::epaint::Shape::Text(text) if text.galley.text() == "Diagnostics" => {
-                        Some(text.pos + text.galley.size() / 2.0)
+                    egui::epaint::Shape::LineSegment { points, stroke }
+                        if stroke.color == palette.accent =>
+                    {
+                        Some(*points)
                     }
                     _ => None,
                 })
                 .unwrap();
-            let palette = theme::Palette::new(true);
-            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::epaint::Shape::Rect(rect) if rect.fill == palette.selected_card && rect.rect.right() < 480.0)));
+            assert!(!output.shapes.iter().any(|shape| matches!(
+                &shape.shape, egui::epaint::Shape::Rect(rect)
+                    if rect.fill == palette.surface || rect.fill == palette.selected_card
+            )));
+            let centres = Tab::ALL.map(|tab| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::epaint::Shape::Text(text) if text.galley.text() == tab.label() => {
+                            Some(text.pos + text.galley.size() / 2.0)
+                        }
+                        _ => None,
+                    })
+                    .unwrap()
+            });
+            let selected_centre =
+                centres[Tab::ALL.iter().position(|tab| *tab == selected).unwrap()];
+            assert!((selected_centre.x - active[0].lerp(active[1], 0.5).x).abs() <= 1.0);
+            assert!(active[0].y > selected_centre.y);
+            for pair in centres.windows(2) {
+                assert!((pair[1].x - pair[0].x - 87.0).abs() <= 1.0);
+                assert!((pair[1].y - pair[0].y).abs() <= 1.0);
+            }
+            let diagnostics = centres[3];
             assert!(diagnostics.x < 420.0);
             output.drop_without_applying_deltas();
-            (diagnostics, changed, selected)
+            if let Some(tab) = change {
+                selected = tab;
+            }
+            (diagnostics, change, selected)
         };
         let (diagnostics, _, _) = draw(vec![]);
         for pressed in [true, false] {
-            let (_, changed, value) = draw(vec![
+            let (_, change, value) = draw(vec![
                 egui::Event::PointerMoved(diagnostics),
                 egui::Event::PointerButton {
                     pos: diagnostics,
@@ -2749,10 +2882,12 @@ mod tests {
                 },
             ]);
             if !pressed {
-                assert!(changed);
-                assert_eq!(value, 3);
+                assert_eq!(change, Some(Tab::Diagnostics));
+                assert_eq!(value, Tab::Diagnostics);
             }
         }
+        let (_, change, selected) = draw(vec![]);
+        assert_eq!((change, selected), (None, Tab::Diagnostics));
     }
 
     #[test]
@@ -2829,7 +2964,7 @@ mod tests {
             pass(&mut app, &ctx, Vec2::new(880.0, 1000.0), 180.0),
             vec![Vec2::new(880.0, 300.0)]
         );
-        app.tab = 2;
+        app.tab = Tab::Settings;
         assert_eq!(
             pass(&mut app, &ctx, Vec2::new(880.0, 300.0), 600.0),
             vec![Vec2::new(640.0, 300.0)]
@@ -3355,7 +3490,6 @@ mod tests {
         }
         for count in [1, 3, 4, 6, 7, 9, 12, 40] {
             let mut app = application();
-            let template = app.monitors[0].clone();
             app.monitors = (0..count)
                 .map(|index| Monitor {
                     path: format!(
@@ -3376,7 +3510,6 @@ mod tests {
                         height: 1080,
                         rotation: 1,
                     }),
-                    ..template.clone()
                 })
                 .collect();
             let ctx = egui::Context::default();
@@ -3831,6 +3964,11 @@ mod tests {
 
     #[test]
     fn disabled_monitor_popup_keeps_its_physical_target_when_the_list_changes() {
+        type MenuGeometry = (
+            Vec<(String, egui::Id, egui::Rect)>,
+            Option<String>,
+            Option<egui::Rect>,
+        );
         fn label_rect(shape: &egui::epaint::Shape, text: &str) -> Option<egui::Rect> {
             match shape {
                 egui::epaint::Shape::Text(shape) if shape.galley.text() == text => {
@@ -3842,15 +3980,7 @@ mod tests {
                 _ => None,
             }
         }
-        fn draw(
-            app: &Application,
-            ctx: &egui::Context,
-            events: Vec<egui::Event>,
-        ) -> (
-            Vec<(String, egui::Id, egui::Rect)>,
-            Option<String>,
-            Option<egui::Rect>,
-        ) {
+        fn draw(app: &Application, ctx: &egui::Context, events: Vec<egui::Event>) -> MenuGeometry {
             let mut responses = Vec::new();
             let mut selected = None;
             let output = ctx.run_ui(
@@ -4129,20 +4259,22 @@ mod tests {
         let path = r"\\?\DISPLAY#MODEL#A#{GUID}".to_owned();
         let other = r"\\?\DISPLAY#MODEL#B#{GUID}".to_owned();
         let (tx, rx) = mpsc::channel();
-        let mut settings = Settings::default();
-        settings.selected = "Work".into();
-        settings.profiles = vec![
-            Profile {
-                name: "Work".into(),
-                targets: BTreeSet::from([path.clone()]),
-                primary: None,
-            },
-            Profile {
-                name: "Default".into(),
-                targets: BTreeSet::from([path.clone(), other]),
-                primary: None,
-            },
-        ];
+        let settings = Settings {
+            selected: "Work".into(),
+            profiles: vec![
+                Profile {
+                    name: "Work".into(),
+                    targets: BTreeSet::from([path.clone()]),
+                    primary: None,
+                },
+                Profile {
+                    name: "Default".into(),
+                    targets: BTreeSet::from([path.clone(), other]),
+                    primary: None,
+                },
+            ],
+            ..Default::default()
+        };
         Application {
             settings_draft: settings.clone(),
             settings,
@@ -4162,7 +4294,8 @@ mod tests {
             status: String::new(),
             error: false,
             status_expires: None,
-            tab: 0,
+            tab: Tab::Monitors,
+            diagnostics: None,
             last_scan: Instant::now(),
             save_dialog: false,
             save_name: String::new(),
@@ -4220,10 +4353,27 @@ mod tests {
 
     #[test]
     fn quarantine_blocks_apply_but_not_read_only_save_preflight() {
-        assert!(preflight_allowed(false, true, true, true, false));
-        assert!(!preflight_allowed(false, true, true, true, true));
-        assert!(!preflight_allowed(true, true, true, false, false));
-        assert!(!preflight_allowed(false, false, true, false, false));
+        let mut app = application();
+        let save = PreflightAction::Save {
+            name: "Example".into(),
+            primary: None,
+            baseline: Default::default(),
+        };
+        let apply = PreflightAction::Apply {
+            name: "Example".into(),
+            targets: Default::default(),
+            primary: None,
+            baseline: Default::default(),
+        };
+        app.quarantined = true;
+        assert!(app.preflight_allowed(&save));
+        assert!(!app.preflight_allowed(&apply));
+        app.quarantined = false;
+        app.busy = true;
+        assert!(!app.preflight_allowed(&save));
+        app.busy = false;
+        app.reliable = false;
+        assert!(!app.preflight_allowed(&save));
     }
 
     #[test]
@@ -4528,7 +4678,7 @@ mod tests {
             assert!(app.pending.is_none());
             assert_eq!(app.settings.selected, "Default");
             assert_eq!(app.settings.preferences.dark, dark);
-            assert_eq!(app.tab, 0);
+            assert_eq!(app.tab, Tab::Monitors);
             assert_eq!(app.status, status);
         }
     }
@@ -4772,6 +4922,87 @@ mod tests {
         std::fs::remove_dir_all(&app.dir).unwrap();
     }
     #[test]
+    fn opening_settings_leaves_unnamed_monitors_out_of_the_alias_map() {
+        let mut app = application();
+        let ctx = egui::Context::default();
+        Application::configure_egui(&ctx);
+        ctx.run_ui(Default::default(), |ui| app.settings_ui(ui, &ctx))
+            .drop_without_applying_deltas();
+        assert!(app.settings_draft.aliases.is_empty());
+    }
+
+    #[test]
+    fn diagnostics_renders_empty_loaded_and_error_states_in_both_themes() {
+        fn collect_labels(shape: &egui::epaint::Shape, labels: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => labels.push(text.galley.text().to_owned()),
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect_labels(shape, labels);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for dark in [false, true] {
+            for (snapshot, expected) in [
+                (Ok(String::new()), "No activity recorded yet."),
+                (Ok("Synthetic diagnostic".into()), "Synthetic diagnostic"),
+                (Err("Synthetic read error".into()), "Log unavailable"),
+            ] {
+                let mut app = application();
+                app.diagnostics = Some(snapshot);
+                let ctx = egui::Context::default();
+                Application::set_theme(&ctx, dark);
+                let output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            Vec2::new(480.0, 320.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        egui::CentralPanel::default().show(ui, |ui| app.diagnostics_ui(ui));
+                    },
+                );
+                let mut labels = Vec::new();
+                for shape in &output.shapes {
+                    collect_labels(&shape.shape, &mut labels);
+                }
+                for label in ["ACTIVITY LOG", "Refresh", "Copy log", "Clear log", expected] {
+                    assert!(labels.iter().any(|text| text == label), "missing {label}");
+                }
+                output.drop_without_applying_deltas();
+            }
+        }
+    }
+
+    #[test]
+    fn diagnostics_snapshot_stays_cached_until_the_app_logs_a_change() {
+        let mut app = application();
+        app.dir = std::env::temp_dir().join(format!(
+            "monitor-diagnostics-cache-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir(&app.dir).unwrap();
+        let path = app.dir.join("diagnostics.log");
+        app.load_diagnostics_if_needed();
+        assert_eq!(app.diagnostics.as_ref().unwrap().as_ref().unwrap(), "");
+        std::fs::write(&path, "External diagnostic").unwrap();
+        app.load_diagnostics_if_needed();
+        assert_eq!(app.diagnostics.as_ref().unwrap().as_ref().unwrap(), "");
+        app.report("App diagnostic", false);
+        app.load_diagnostics_if_needed();
+        let contents = app.diagnostics.as_ref().unwrap().as_ref().unwrap();
+        assert!(contents.contains("External diagnostic") && contents.contains("App diagnostic"));
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(&app.dir).unwrap();
+    }
+
+    #[test]
     fn tray_preferences_persist_only_the_requested_setting() {
         let mut app = application();
         app.dir = std::env::temp_dir().join(format!(
@@ -4797,7 +5028,7 @@ mod tests {
         let mut app = application();
         app.dir =
             std::env::temp_dir().join(format!("monitor-live-theme-test-{}", std::process::id()));
-        app.tab = 2;
+        app.tab = Tab::Settings;
         app.busy = true;
         app.settings_draft
             .aliases
@@ -4858,7 +5089,7 @@ mod tests {
         app.busy = false;
         app.save_dialog = false;
         for dark in [true, false] {
-            for tab in 0..4 {
+            for tab in Tab::ALL {
                 app.tab = tab;
                 let ctx = egui::Context::default();
                 Application::set_theme(&ctx, dark);
@@ -4868,7 +5099,7 @@ mod tests {
                 }).count();
                 assert!(
                     body_pixels >= 8,
-                    "Hippo missing from tab {tab}, dark={dark}"
+                    "Hippo missing from tab {tab:?}, dark={dark}"
                 );
                 output.drop_without_applying_deltas();
             }
@@ -4890,6 +5121,80 @@ mod tests {
             expected.to_normalized_gamma_f32()
         );
         output.drop_without_applying_deltas();
+    }
+    #[test]
+    fn riverbank_meets_workspace_without_an_empty_bar_and_leaves_room_for_status() {
+        for dark in [false, true] {
+            for status in ["", "Settings saved."] {
+                let ctx = egui::Context::default();
+                Application::set_theme(&ctx, dark);
+                let mut app = application();
+                app.status = status.into();
+                let window = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(640.0, 760.0));
+                let mut workspace_bottom = 0.0;
+                // A bottom panel measures its content on the first pass.
+                for _ in 0..2 {
+                    ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(window),
+                            ..Default::default()
+                        },
+                        |ui| app.status_bar(ui),
+                    )
+                    .drop_without_applying_deltas();
+                }
+                let output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(window),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        app.status_bar(ui);
+                        workspace_bottom = ui.available_rect_before_wrap().bottom();
+                    },
+                );
+                let bank = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| {
+                        if let egui::Shape::Mesh(mesh) = &shape.shape {
+                            Some((mesh.vertices[0].pos, mesh.vertices[3].pos, shape.clip_rect))
+                        } else {
+                            None
+                        }
+                    })
+                    .expect("riverbank mesh");
+                let text_bottom = output.shapes.iter().find_map(|shape| {
+                    if let egui::Shape::Text(text) = &shape.shape {
+                        Some(text.pos.y + text.galley.rect.bottom())
+                    } else {
+                        None
+                    }
+                });
+                output.drop_without_applying_deltas();
+                assert_eq!(bank.0.x, window.left());
+                assert_eq!(bank.1.x, window.right());
+                assert_eq!(bank.1.y, window.bottom());
+                assert_eq!(bank.1.y - bank.0.y, pixel_runner::FOOTER_LANE_HEIGHT as f32);
+                assert!(bank.2.contains(bank.0) && bank.2.contains(bank.1));
+                if status.is_empty() {
+                    assert_eq!(
+                        bank.0.y, workspace_bottom,
+                        "No separator or margin above the scenery"
+                    );
+                } else {
+                    assert!(
+                        bank.0.y > workspace_bottom,
+                        "Status keeps its own row above the scenery"
+                    );
+                    let text_bottom = text_bottom.expect("visible status text");
+                    assert!(
+                        text_bottom <= bank.0.y,
+                        "Status text must not overlap the riverbank"
+                    );
+                }
+            }
+        }
     }
     #[test]
     fn monitor_information_has_independent_stable_ids_after_reordering() {

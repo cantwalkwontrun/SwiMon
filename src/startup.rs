@@ -4,7 +4,7 @@ use std::{path::Path, ptr};
 use windows_sys::{Win32::System::Registry::*, core::w};
 
 const RUN: windows_sys::core::PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-const VALUE: windows_sys::core::PCWSTR = w!("MonitorSwitcher");
+const VALUE: windows_sys::core::PCWSTR = w!("SwiMon");
 
 // Test-thread fixtures keep Settings-page integration tests away from the real registry.
 #[cfg(test)]
@@ -214,7 +214,7 @@ fn plan(existing: Option<&str>, expected: &str, enabled: bool) -> AppResult<Opti
                 .trim()
                 .eq_ignore_ascii_case(expected.trim_matches('"'))
     }) {
-        return Err("Windows startup points to another Monitor Switcher copy. Its entry was preserved; update that registration before saving this setting.".into());
+        return Err("Windows startup points to another SwiMon copy. Its entry was preserved; update that registration before saving this setting.".into());
     }
     Ok(enabled.then(|| expected.to_owned()))
 }
@@ -229,18 +229,42 @@ pub fn registered() -> AppResult<bool> {
 /// Restore registration if saving the preferences file fails.
 pub fn save(enabled: bool, persist: impl FnOnce() -> AppResult<()>) -> AppResult<()> {
     let expected = command(&std::env::current_exe().map_err(|e| e.to_string())?)?;
+    save_with(&expected, enabled, read, write, persist)
+}
+
+fn save_with(
+    expected: &str,
+    enabled: bool,
+    read: impl Fn() -> AppResult<Option<String>>,
+    write: impl Fn(Option<&str>) -> AppResult<()>,
+    persist: impl FnOnce() -> AppResult<()>,
+) -> AppResult<()> {
     let previous = read()?;
-    let desired = plan(previous.as_deref(), &expected, enabled)?;
+    let desired = plan(previous.as_deref(), expected, enabled)?;
     let changed = previous != desired;
     if changed {
         write(desired.as_deref())?;
     }
     if let Err(error) = persist() {
         if changed {
-            if let Err(rollback) = write(previous.as_deref()) {
-                return Err(format!(
-                    "{error} Startup registration could not be restored: {rollback}"
-                ));
+            match read() {
+                Ok(current) if current == desired => {
+                    if let Err(rollback) = write(previous.as_deref()) {
+                        return Err(format!(
+                            "{error} Startup registration could not be restored: {rollback}"
+                        ));
+                    }
+                }
+                Ok(_) => {
+                    return Err(format!(
+                        "{error} Startup registration changed during the save; the newer entry was preserved."
+                    ));
+                }
+                Err(check) => {
+                    return Err(format!(
+                        "{error} Startup registration could not be checked before rollback: {check}"
+                    ));
+                }
             }
         }
         return Err(error);
@@ -252,13 +276,44 @@ pub fn save(enabled: bool, persist: impl FnOnce() -> AppResult<()>) -> AppResult
 mod tests {
     use super::*;
     #[test]
+    fn rollback_restores_only_when_the_registration_still_matches() {
+        use std::cell::RefCell;
+        let expected = r#""C:\Example\SwiMon.exe""#;
+        let other = r#""C:\Other\SwiMon.exe""#;
+        for intervening_write in [false, true] {
+            let entry = RefCell::new(None);
+            let error = save_with(
+                expected,
+                true,
+                || Ok(entry.borrow().clone()),
+                |value| {
+                    *entry.borrow_mut() = value.map(str::to_owned);
+                    Ok(())
+                },
+                || {
+                    assert_eq!(entry.borrow().as_deref(), Some(expected));
+                    if intervening_write {
+                        *entry.borrow_mut() = Some(other.into());
+                    }
+                    Err("Synthetic settings write failure.".into())
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.contains("newer entry was preserved"),
+                intervening_write
+            );
+            assert_eq!(
+                entry.into_inner().as_deref(),
+                intervening_write.then_some(other)
+            );
+        }
+    }
+    #[test]
     fn quotes_paths_with_spaces_and_rejects_invalid_commands() {
         assert_eq!(
-            command(Path::new(
-                r"C:\Program Files\Monitor Switcher\MonitorSwitcher.exe"
-            ))
-            .unwrap(),
-            r#""C:\Program Files\Monitor Switcher\MonitorSwitcher.exe""#
+            command(Path::new(r"C:\Program Files\SwiMon\SwiMon.exe")).unwrap(),
+            r#""C:\Program Files\SwiMon\SwiMon.exe""#
         );
         assert!(command(Path::new("relative.exe")).is_err());
         assert!(command(Path::new(r"C:\App\startup.cmd")).is_err());
@@ -266,11 +321,11 @@ mod tests {
     }
     #[test]
     fn registration_targets_only_the_current_app() {
-        let expected = r#""C:\Apps\MonitorSwitcher.exe""#;
+        let expected = r#""C:\Apps\SwiMon.exe""#;
         assert_eq!(plan(None, expected, true).unwrap(), Some(expected.into()));
         assert_eq!(plan(Some(expected), expected, false).unwrap(), None);
         assert_eq!(plan(None, expected, false).unwrap(), None);
-        assert!(plan(Some(r#""C:\Other\MonitorSwitcher.exe""#), expected, true).is_err());
-        assert!(plan(Some(r#""C:\Other\MonitorSwitcher.exe""#), expected, false).is_err());
+        assert!(plan(Some(r#""C:\Other\SwiMon.exe""#), expected, true).is_err());
+        assert!(plan(Some(r#""C:\Other\SwiMon.exe""#), expected, false).is_err());
     }
 }

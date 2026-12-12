@@ -92,12 +92,14 @@ fn query(all: bool) -> AppResult<Snapshot> {
                 &mut targets,
                 (luid(path.targetInfo.adapterId), path.targetInfo.id),
                 || {
-                    let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
-                    target.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
-                        size: size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
-                        adapterId: path.targetInfo.adapterId,
-                        id: path.targetInfo.id,
+                    let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+                        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+                            size: size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+                            adapterId: path.targetInfo.adapterId,
+                            id: path.targetInfo.id,
+                        },
+                        ..Default::default()
                     };
                     let code = unsafe { DisplayConfigGetDeviceInfo(&mut target.header) };
                     (
@@ -115,12 +117,14 @@ fn query(all: bool) -> AppResult<Snapshot> {
             }
             let device = if active {
                 cached_lookup(&mut sources, source(path), || {
-                    let mut name = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
-                    name.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-                        size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
-                        adapterId: path.sourceInfo.adapterId,
-                        id: path.sourceInfo.id,
+                    let mut name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+                        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                            size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                            adapterId: path.sourceInfo.adapterId,
+                            id: path.sourceInfo.id,
+                        },
+                        ..Default::default()
                     };
                     if unsafe { DisplayConfigGetDeviceInfo(&mut name.header) } == 0 {
                         utf16(&name.viewGdiDeviceName)
@@ -371,22 +375,10 @@ fn verify_modes(expected: &Snapshot, actual: &Snapshot, retained_only: bool) -> 
             None if retained_only => continue,
             None => return Err("Missing physical monitor during mode verification.".into()),
         };
-        let source_pixel_format = |snapshot: &Snapshot, e: &Entry| -> AppResult<i32> {
-            let mode = e
-                .source_index
-                .and_then(|i| snapshot.modes.get(i))
-                .ok_or("Missing source mode during rollback verification.")?;
-            if mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
-                || luid(mode.adapterId) != luid(e.path.sourceInfo.adapterId)
-                || mode.id != e.path.sourceInfo.id
-            {
-                return Err("Inconsistent source mode during rollback verification.".into());
-            }
-            Ok(unsafe { mode.Anonymous.sourceMode.pixelFormat })
-        };
         let target = entry.path.targetInfo;
         let observed_target = observed.path.targetInfo;
-        if source_pixel_format(expected, entry)? != source_pixel_format(actual, observed)?
+        if source_mode(expected, entry)?.1.pixelFormat
+            != source_mode(actual, observed)?.1.pixelFormat
             || target.scaling != observed_target.scaling
             || !same_rate(target.refreshRate, observed_target.refreshRate)
             || target.scanLineOrdering != observed_target.scanLineOrdering
@@ -485,29 +477,45 @@ fn wait_for(expected: &BTreeMap<String, Geometry>) -> AppResult<()> {
     Err(error)
 }
 
+fn source_mode(
+    snapshot: &Snapshot,
+    entry: &Entry,
+) -> AppResult<(usize, DISPLAYCONFIG_SOURCE_MODE)> {
+    let index = entry.source_index.ok_or("Missing source mode.")?;
+    let mode = snapshot
+        .modes
+        .get(index)
+        .ok_or("Source mode is out of bounds.")?;
+    if mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
+        || luid(mode.adapterId) != luid(entry.path.sourceInfo.adapterId)
+        || mode.id != entry.path.sourceInfo.id
+    {
+        return Err("Inconsistent source mode binding.".into());
+    }
+    // SAFETY: The mode tag has been checked before reading the source member.
+    Ok((index, unsafe { mode.Anonymous.sourceMode }))
+}
+
 fn correction(snapshot: &Snapshot, desired: &BTreeMap<String, Geometry>) -> AppResult<Snapshot> {
     let mut adjusted = snapshot.clone();
+    let mut bindings = BTreeMap::new();
     for e in &snapshot.entries {
         let g = desired
             .get(&e.monitor.path)
             .ok_or("Unexpected monitor during arrangement correction.")?;
-        let index = e
-            .source_index
-            .ok_or("No source mode for arrangement correction.")?;
-        let mut s = unsafe { adjusted.modes[index].Anonymous.sourceMode };
+        let (index, mut s) = source_mode(snapshot, e)?;
+        if bindings.insert(source(&e.path), (e, g)).is_some() {
+            return Err("Duplicate source binding during arrangement correction.".into());
+        }
         s.position.x = g.x;
         s.position.y = g.y;
         s.width = g.width;
         s.height = g.height;
         adjusted.modes[index].Anonymous.sourceMode = s;
     }
-    for p in &mut adjusted.paths {
-        let entry = snapshot
-            .entries
-            .iter()
-            .find(|e| source(&e.path) == source(p))
-            .ok_or("Invalid path binding.")?;
-        let g = &desired[&entry.monitor.path];
+    let mut paths = Vec::with_capacity(adjusted.paths.len());
+    for mut p in std::mem::take(&mut adjusted.paths) {
+        let (entry, g) = bindings.get(&source(&p)).ok_or("Invalid path binding.")?;
         p.targetInfo.rotation = g.rotation as i32;
         if entry.monitor.geometry.as_ref().is_some_and(|old| {
             old.width != g.width || old.height != g.height || old.rotation != g.rotation
@@ -515,16 +523,10 @@ fn correction(snapshot: &Snapshot, desired: &BTreeMap<String, Geometry>) -> AppR
             // Request fresh target timing when source dimensions/orientation change.
             p.targetInfo.Anonymous.modeInfoIdx = u32::MAX;
         }
+        paths.push((!(g.x == 0 && g.y == 0), p));
     }
-    adjusted.paths.sort_by_key(|p| {
-        let e = snapshot
-            .entries
-            .iter()
-            .find(|e| source(&e.path) == source(p))
-            .unwrap();
-        let g = &desired[&e.monitor.path];
-        !(g.x == 0 && g.y == 0)
-    });
+    paths.sort_by_key(|(not_primary, _)| *not_primary);
+    adjusted.paths = paths.into_iter().map(|(_, path)| path).collect();
     Ok(adjusted)
 }
 
@@ -983,26 +985,34 @@ mod tests {
             height: 1080,
             rotation: 1,
         });
-        let mut source = DISPLAYCONFIG_MODE_INFO::default();
-        source.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
-        let mut source_mode = DISPLAYCONFIG_SOURCE_MODE::default();
-        source_mode.width = 1920;
-        source_mode.height = 1080;
-        source_mode.pixelFormat = DISPLAYCONFIG_PIXELFORMAT_32BPP;
-        source.Anonymous.sourceMode = source_mode;
-        let mut target = DISPLAYCONFIG_MODE_INFO::default();
-        target.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_TARGET;
-        target.id = 1;
-        let mut signal = DISPLAYCONFIG_VIDEO_SIGNAL_INFO::default();
-        signal.pixelRate = 148_500_000;
-        signal.hSyncFreq = DISPLAYCONFIG_RATIONAL {
-            Numerator: 67500,
-            Denominator: 1,
+        let mut source = DISPLAYCONFIG_MODE_INFO {
+            infoType: DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
+            ..Default::default()
         };
-        signal.vSyncFreq = e.path.targetInfo.refreshRate;
-        signal.activeSize = DISPLAYCONFIG_2DREGION { cx: 1920, cy: 1080 };
-        signal.totalSize = DISPLAYCONFIG_2DREGION { cx: 2200, cy: 1125 };
-        signal.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE;
+        let source_mode = DISPLAYCONFIG_SOURCE_MODE {
+            width: 1920,
+            height: 1080,
+            pixelFormat: DISPLAYCONFIG_PIXELFORMAT_32BPP,
+            ..Default::default()
+        };
+        source.Anonymous.sourceMode = source_mode;
+        let mut target = DISPLAYCONFIG_MODE_INFO {
+            infoType: DISPLAYCONFIG_MODE_INFO_TYPE_TARGET,
+            id: 1,
+            ..Default::default()
+        };
+        let signal = DISPLAYCONFIG_VIDEO_SIGNAL_INFO {
+            pixelRate: 148_500_000,
+            hSyncFreq: DISPLAYCONFIG_RATIONAL {
+                Numerator: 67500,
+                Denominator: 1,
+            },
+            vSyncFreq: e.path.targetInfo.refreshRate,
+            activeSize: DISPLAYCONFIG_2DREGION { cx: 1920, cy: 1080 },
+            totalSize: DISPLAYCONFIG_2DREGION { cx: 2200, cy: 1125 },
+            scanLineOrdering: DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE,
+            ..Default::default()
+        };
         target.Anonymous.targetMode = DISPLAYCONFIG_TARGET_MODE {
             targetVideoSignalInfo: signal,
         };
@@ -1022,6 +1032,17 @@ mod tests {
         snapshot.modes[1].Anonymous.targetMode = DISPLAYCONFIG_TARGET_MODE {
             targetVideoSignalInfo: signal,
         };
+    }
+
+    #[test]
+    fn correction_rejects_missing_or_mismatched_source_modes() {
+        let mut snapshot = active_snapshot();
+        let desired = geometry(&snapshot).unwrap();
+        assert!(correction(&snapshot, &desired).is_ok());
+        for index in [None, Some(1), Some(2)] {
+            snapshot.entries[0].source_index = index;
+            assert!(correction(&snapshot, &desired).is_err());
+        }
     }
 
     #[test]

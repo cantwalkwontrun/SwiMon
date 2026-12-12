@@ -89,7 +89,7 @@ fn assert_requested_startup_save_preserves_unusable_entry(entry: AppResult<Optio
 #[test]
 fn unrelated_settings_save_succeeds_with_foreign_startup_entry() {
     assert_unrelated_settings_save_ignores_startup(Ok(Some(
-        r#""C:\SyntheticOther\MonitorSwitcher.exe""#.into(),
+        r#""C:\SyntheticOther\SwiMon.exe""#.into(),
     )));
 }
 
@@ -103,7 +103,7 @@ fn unrelated_settings_save_succeeds_with_unreadable_startup_entry() {
 #[test]
 fn requested_startup_save_preserves_foreign_entry_and_settings() {
     assert_requested_startup_save_preserves_unusable_entry(Ok(Some(
-        r#""C:\SyntheticOther\MonitorSwitcher.exe""#.into(),
+        r#""C:\SyntheticOther\SwiMon.exe""#.into(),
     )));
 }
 

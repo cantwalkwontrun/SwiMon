@@ -8,8 +8,7 @@ pub enum Antic {
     Yawn,
     Bump,
     Smoke,
-    Inject,
-    Drugged,
+    Dapper,
     Fire,
     SmokeFire,
     Poop,
@@ -23,8 +22,7 @@ impl Antic {
             Self::Yawn => 2.8,
             Self::Bump => 1.0,
             Self::Smoke => 6.0,
-            Self::Inject => 3.6,
-            Self::Drugged => 5.0,
+            Self::Dapper => 6.0,
             Self::SmokeFire => 3.5,
             Self::Poop => 1.8,
         }
@@ -73,7 +71,7 @@ impl Antics {
 
     fn choose(roll: u32) -> Option<Antic> {
         // One decision per 7–16 visible idle seconds, not per frame.
-        // Smoking and the cartoon injection each get 2,200 of 10,000 rolls.
+        // Smoking and the top-hat appearance each get 2,200 of 10,000 rolls.
         match roll % 10_000 {
             0..2425 => Some(Antic::Jump),
             2425..4850 => Some(Antic::Graze),
@@ -82,13 +80,12 @@ impl Antics {
             5450..7650 => Some(Antic::Smoke),
             7650..7750 => Some(Antic::Fire),
             7750..7800 => Some(Antic::Poop),
-            _ => Some(Antic::Inject),
+            _ => Some(Antic::Dapper),
         }
     }
 
     fn continuation(kind: Antic, roll: u64) -> Option<Antic> {
         match kind {
-            Antic::Inject => Some(Antic::Drugged),
             Antic::Smoke if roll.is_multiple_of(100) => Some(Antic::SmokeFire),
             _ => None,
         }
@@ -155,7 +152,7 @@ mod tests {
         assert_eq!(count(Antic::Smoke), 2200);
         assert_eq!(count(Antic::Fire), 100);
         assert_eq!(count(Antic::Poop), 50);
-        assert_eq!(count(Antic::Inject), 2200);
+        assert_eq!(count(Antic::Dapper), 2200);
         assert_eq!(
             (0..100)
                 .filter(|roll| Antics::continuation(Antic::Smoke, *roll) == Some(Antic::SmokeFire))
@@ -163,10 +160,7 @@ mod tests {
             1
         );
         assert_eq!(Antics::continuation(Antic::Smoke, 99), None);
-        assert_eq!(
-            Antics::continuation(Antic::Inject, 99),
-            Some(Antic::Drugged)
-        );
+        assert_eq!(Antics::continuation(Antic::Dapper, 99), None);
     }
 
     #[test]
@@ -177,8 +171,7 @@ mod tests {
             Antic::Yawn,
             Antic::Bump,
             Antic::Smoke,
-            Antic::Inject,
-            Antic::Drugged,
+            Antic::Dapper,
             Antic::Fire,
             Antic::SmokeFire,
             Antic::Poop,
@@ -196,20 +189,16 @@ mod tests {
     }
 
     #[test]
-    fn drug_sequence_and_smoke_fire_finish_without_looping_or_replaying_hidden_time() {
+    fn top_hat_and_smoke_fire_finish_without_looping_or_replaying_hidden_time() {
         let mut antics = Antics {
             rng: 1,
             until_next: 8.0,
             playing: Some(Playing {
-                kind: Antic::Inject,
-                elapsed: Antic::Inject.duration() - 0.01,
+                kind: Antic::Dapper,
+                elapsed: Antic::Dapper.duration() - 0.01,
             }),
         };
         antics.advance(0.1, true, false);
-        assert_eq!(antics.playing.unwrap().kind, Antic::Drugged);
-        for _ in 0..60 {
-            antics.advance(0.1, true, false);
-        }
         assert!(antics.playing.is_none());
         antics.playing = Some(Playing {
             kind: Antic::SmokeFire,

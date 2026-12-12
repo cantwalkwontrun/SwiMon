@@ -51,9 +51,25 @@ pub struct Monitor {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Profile {
     pub name: String,
+    #[serde(deserialize_with = "deserialize_targets")]
     pub targets: BTreeSet<String>,
     #[serde(default)]
     pub primary: Option<String>,
+}
+
+fn deserialize_targets<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeSet<String>, D::Error> {
+    let mut targets = BTreeSet::new();
+    for target in Vec::<String>::deserialize(deserializer)? {
+        let target = key(&target);
+        if !strong_path(&target) || !targets.insert(target) {
+            return Err(serde::de::Error::custom(
+                "Profile has an invalid or duplicate physical monitor identity.",
+            ));
+        }
+    }
+    Ok(targets)
 }
 
 pub fn profile_matches(profile: &Profile, monitors: &[Monitor]) -> bool {
@@ -72,9 +88,17 @@ pub fn profile_matches(profile: &Profile, monitors: &[Monitor]) -> bool {
         })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RiverLocation {
+    pub latitude: f64,
+    pub longitude: f64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub river_location: Option<RiverLocation>,
     pub dark: bool,
     pub always_on_top: bool,
     pub minimise_to_tray: bool,
@@ -86,6 +110,7 @@ pub struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            river_location: None,
             dark: true,
             always_on_top: false,
             minimise_to_tray: true,
@@ -130,12 +155,18 @@ impl Settings {
         if self.version != 2 {
             return Err("Unsupported settings version; no settings were overwritten.".into());
         }
+        if let Some(location) = self.preferences.river_location
+            && (!(-90.0..=90.0).contains(&location.latitude)
+                || !(-180.0..=180.0).contains(&location.longitude))
+        {
+            return Err("Invalid riverbank latitude or longitude.".into());
+        }
         let mut names = BTreeSet::new();
         for p in &self.profiles {
             if !profile_name_valid(p.name.trim()) || !names.insert(p.name.trim().to_lowercase()) {
                 return Err("Profile names must be non-empty and unique.".into());
             }
-            if p.targets.is_empty() || p.targets.iter().any(|p| !strong_path(p)) {
+            if p.targets.is_empty() || p.targets.iter().any(|p| !strong_path(p) || *p != key(p)) {
                 return Err(format!(
                     "Profile '{}' has an empty or invalid monitor set.",
                     p.name
@@ -361,6 +392,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn riverbank_defaults_for_existing_settings_and_round_trips_offline() {
+        let mut settings: Settings = serde_json::from_str(
+            r#"{"version":2,"selected":"Work","profiles":[],"preferences":{"dark":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(settings.preferences.river_location, None);
+        assert!(
+            serde_json::to_value(&settings.preferences)
+                .unwrap()
+                .get("river_location")
+                .is_none()
+        );
+        let town = RiverLocation {
+            latitude: -33.9,
+            longitude: 151.2,
+        };
+        settings.preferences.river_location = Some(town);
+        let saved = serde_json::to_vec(&settings).unwrap();
+        let loaded: Settings = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(loaded.preferences.river_location, Some(town));
+        assert!(loaded.preferences.dark);
+        assert_eq!(loaded.selected, "Work");
+        settings
+            .preferences
+            .river_location
+            .as_mut()
+            .unwrap()
+            .longitude = 181.;
+        assert!(settings.validate().is_err());
+    }
+
+    #[test]
     fn obsolete_hippo_switch_is_ignored_without_changing_other_preferences() {
         for value in [false, true] {
             let preferences: Preferences = serde_json::from_str(&format!(
@@ -523,7 +586,7 @@ mod tests {
             active: true,
             geometry: Some(landscape(0)),
         };
-        assert!(profile_matches(&profile, &[monitor.clone()]));
+        assert!(profile_matches(&profile, std::slice::from_ref(&monitor)));
         let shifted = Monitor {
             geometry: Some(landscape(1920)),
             ..monitor

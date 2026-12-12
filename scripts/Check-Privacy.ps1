@@ -1,7 +1,7 @@
 param([string]$Executable)
 $ErrorActionPreference = 'Stop'
 $projectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-if (-not $Executable) { $Executable = Join-Path $projectRoot 'dist\MonitorSwitcher.exe' }
+if (-not $Executable) { $Executable = Join-Path $projectRoot 'dist\SwiMon.exe' }
 
 # Read Git output as bytes, so staged binary files and unusual filenames are
 # checked without text conversion, path quoting or shell interpolation.
@@ -107,7 +107,7 @@ try {
         Test-PrivateBytes ([IO.File]::ReadAllBytes($Executable)) ([IO.Path]::GetRelativePath($projectRoot,$Executable)) $true
     }
     if ($failures.Count -gt 0) { throw ('Privacy audit failed for: ' + (($failures | Sort-Object -Unique) -join ', ') + '. Private values were not printed.') }
-    foreach ($sample in @('settings.json','monitor-layout.cfg','monitor-inspection.json','.build/check.json','.env','backups/old.exe','dist/MonitorSwitcher.exe')) {
+    foreach ($sample in @('settings.json','monitor-layout.cfg','monitor-inspection.json','.build/check.json','.env','backups/old.exe','dist/SwiMon.exe')) {
         git check-ignore -q -- $sample
         if ($LASTEXITCODE -ne 0) { throw "A private/output path is not ignored: $sample" }
     }

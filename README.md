@@ -12,7 +12,10 @@ supplies its standard libraries and your graphics driver.
 
 ## Download
 
-[**Download SwiMon.exe for Windows x64**](https://github.com/cantwalkwontrun/monitor-switcher-rust/releases/latest/download/SwiMon.exe)
+[**Download the latest Windows x64 release**](https://github.com/cantwalkwontrun/monitor-switcher-rust/releases/latest)
+
+Under **Assets**, choose **SwiMon.exe** (**MonitorSwitcher.exe** on older
+releases). [Check the download against its SHA-256 checksum](SECURITY.md#checking-a-download).
 
 Save the executable in a permanent folder and open it. There is nothing to
 install. To update, choose **Exit** from the old app's tray menu before replacing
@@ -21,8 +24,7 @@ Upgrading from Monitor Switcher? If you used **Start with Windows**, turn it
 off in the old app before exiting, then enable it in SwiMon. Both versions
 use `%APPDATA%\WorkMonitorSwitcher` for profiles and preferences.
 
-[Release notes and SHA-256 checksums](https://github.com/cantwalkwontrun/monitor-switcher-rust/releases/latest)
-are available alongside each download. Builds are unsigned, so Windows may show
+Builds are unsigned, so Windows may show
 a SmartScreen unknown publisher warning. Download only from this repository's
 release page; no Windows security settings need to be disabled.
 
